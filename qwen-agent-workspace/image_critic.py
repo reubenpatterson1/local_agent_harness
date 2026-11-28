@@ -120,6 +120,13 @@ class CriticLog(object):
             record.update(fields)
             line = json.dumps(record) + "\n"
             if self.f is None:
+                try:
+                    with open(self.path, "rb") as g:
+                        g.seek(-1, 2)
+                        if g.read(1) != b"\n":
+                            line = "\n" + line
+                except OSError:
+                    pass
                 self.f = open(self.path, "a", encoding="utf-8")
             self.f.write(line)
             self.f.flush()
@@ -623,8 +630,10 @@ def edit_with_critic(qe, model_id, loras, jobs, width, height, skill, work_dir, 
                 os.remove(job["output_path"] + ".critic-tmp")
             except OSError:
                 pass
-        session.restore(interrupted)
-        if logged and (done or interrupted):
-            log_end(interrupted)
-        clog.close()
-        _restore_handlers(saved)
+        try:
+            session.restore(interrupted)
+            if logged and (done or interrupted):
+                log_end(interrupted)
+            clog.close()
+        finally:
+            _restore_handlers(saved)

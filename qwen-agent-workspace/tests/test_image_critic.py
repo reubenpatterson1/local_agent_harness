@@ -1286,3 +1286,65 @@ def test_icl13_the_score_subcommand_is_unchanged(env, capsys):
         assert e.value.code == 2
     capsys.readouterr()
     assert _logs(env.tmp) == []
+
+
+# --- review fixes: handler restore, torn log lines, unencodable fields -----------------------------------------------
+
+def test_icl_i1_handlers_are_restored_when_log_end_is_interrupted(env, monkeypatch):
+    sigs = (signal.SIGTERM, signal.SIGHUP)
+    originals = [signal.signal(sig, signal.SIG_DFL) for sig in sigs]
+    try:
+        real_write = ic.CriticLog.write
+
+        def write(self, event, **fields):
+            if event == "run_end":
+                raise KeyboardInterrupt
+            return real_write(self, event, **fields)
+
+        monkeypatch.setattr(ic.CriticLog, "write", write)
+        jobs = env.jobs(1)
+        env.cd.replies[jobs[0]["output_path"]] = [verdict(8)]
+        with pytest.raises(KeyboardInterrupt):
+            env.run(jobs)
+        assert [signal.getsignal(sig) for sig in sigs] == [signal.SIG_DFL, signal.SIG_DFL]
+    finally:
+        for sig, previous in zip(sigs, originals):
+            signal.signal(sig, previous)
+
+
+def test_icl_i2_a_torn_last_line_stays_alone(env, capsys):
+    cli = _cli()
+    jobs = env.jobs(1)
+    critic = os.path.join(env.work, "critic")
+    os.makedirs(critic)
+    path = os.path.join(critic, "critic-log.jsonl")
+    first = json.dumps({"ts": "2026-11-28T10:00:00Z", "run": RUN_A, "event": "vlm", "action": "up", "detail": "x"})
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(first + "\n" + '{"ts": "2026-11-28T10:00:01Z", "run": "' + RUN_A + '", "ev')
+    env.cd.replies[jobs[0]["output_path"]] = [verdict(8)]
+    env.run(jobs)
+    lines = _read(path).decode("utf-8").split("\n")
+    assert lines[0] == first and lines[1].endswith('"ev') and lines[-1] == ""
+    later = lines[2:-1]
+    assert len(later) == 6 and all(json.loads(line)["run"] != RUN_A for line in later)
+    capsys.readouterr()
+    assert cli.main(["log", critic]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.startswith("Error: %s line 2 is not valid JSON" % path)
+    assert " line 3 " not in captured.err
+    # a clean file gets no extra blank line
+    env.cd.replies[jobs[0]["output_path"]] = [verdict(8)]
+    os.remove(path)
+    env.run(jobs)
+    env.run(jobs)
+    assert b"\n\n" not in _read(path)
+
+
+def test_icl_i3_an_unencodable_field_turns_the_log_off_once(tmp_path):
+    said = []
+    path = str(tmp_path / "critic-log.jsonl")
+    clog = ic.CriticLog(path, "r", said.append)
+    clog.write("vlm", action="up", detail={1, 2})
+    clog.write("vlm", action="up", detail="fine")
+    assert len(said) == 1 and said[0].startswith("critic: warning: cannot write the critic log %s (TypeError: " % path)
+    assert clog.dead and not os.path.exists(path)
