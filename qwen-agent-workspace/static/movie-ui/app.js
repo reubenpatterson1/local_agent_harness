@@ -3028,6 +3028,25 @@
       $("#a-train").disabled = true;
       $("#a-train-reason").textContent = "fewer than 8 clips; add clips and rebuild the dataset";
     }
+    $("#a-register-out").textContent = "";
+    show($("#a-register-out"), false);
+    syncActionRegister(a);
+  }
+
+  // Register in catalog: only a trained action has the button, off while the catalog already has
+  // action-<name>. A failed catalog fetch leaves it on; the server refuses a duplicate anyway.
+  async function syncActionRegister(a) {
+    const btn = $("#a-register");
+    show(btn, a.status === "trained");
+    btn.disabled = false;
+    $("#a-register-reason").textContent = "";
+    if (a.status !== "trained") { return; }
+    const res = await api("GET", "/api/loras" + wsQuery());
+    if (!S.action || S.action.action.name !== a.name) { return; }
+    if (res.status === 200 && res.data.entries.some(function (e) { return e.id === "action-" + a.name; })) {
+      btn.disabled = true;
+      $("#a-register-reason").textContent = "already in the catalog as action-" + a.name;
+    }
   }
 
   async function submitAction(body, status) {
@@ -3096,6 +3115,16 @@
       $("#a-train-reason").textContent = res.status === 201 ? "queued job " + res.data.job.id :
         ((res.data && (res.data.errors || [res.data.error]).join("; ")) || "");
       if (res.status === 201) { pollJobs(); }
+    });
+    $("#a-register").addEventListener("click", async function () {
+      const a = S.action.action;
+      $("#a-register").disabled = true;
+      const res = await api("POST", "/api/actions/" + enc(a.name) + "/register", {ws: S.ws});
+      $("#a-register-out").textContent = res.status === 200 ? runText(res.data.run) : errorText(res);
+      show($("#a-register-out"), true);
+      loadCatalogTable();
+      loadCatalog();
+      syncActionRegister(a);
     });
   }
 
