@@ -3,10 +3,15 @@
 (docs/superpowers/specs/2026-11-27-image-critic-design.md, Section 2.7).
 
   bin/image-critic score FILE [FILE ...] [--seed PATH] [--pass-score N] [--json]
+  bin/image-critic log PATH [--run RUN] [--json]
 
 Needs the VLM serving (bin/story-server mlx-vision); it starts and stops nothing and writes nothing. --seed sends
 that photo first, as the edit's source. Exit 0 every file judged; 1 at least one file not judged; 2 a usage error, a
 missing file or the VLM not serving. Python 3.9 and 3.13.
+
+log prints one run of a critic log (PATH is the critic dir or its critic-log.jsonl; the newest run unless --run) as a
+per-job timeline, or with --json that run's lines unchanged. It needs no VLM and writes nothing. Exit 0 printed; 2 the
+log is missing or empty, a line is not a JSON event (its line number is named) or the run is not in it.
 """
 
 import argparse
@@ -24,6 +29,145 @@ def _defects_text(defects):
     return "; ".join(defects) or "no defect named"
 
 
+def _read_log(path):
+    """[(the raw line, its event)] of the critic log at path, blank lines skipped; ValueError naming the first line
+    that is not a JSON object with a string "run" and "event"."""
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for number, raw in enumerate(f, 1):
+            raw = raw.rstrip("\n")
+            if not raw.strip():
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError as e:
+                raise ValueError("%s line %d is not valid JSON: %s" % (path, number, e))
+            if not (isinstance(event, dict) and isinstance(event.get("run"), str)
+                    and isinstance(event.get("event"), str)):
+                raise ValueError("%s line %d is not a critic log event (no \"run\" or \"event\")" % (path, number))
+            rows.append((raw, event))
+    return rows
+
+
+def _replies_note(event):
+    k = len(event.get("replies") or [])
+    return "" if k == 1 else ", %d replies" % k
+
+
+def _timeline(events):
+    """The readable lines of one run's events: the run header, each job's timeline, the redo rounds, the VLM
+    events and the end line."""
+    start = next((e for e in events if e["event"] == "run_start"), None)
+    end = next((e for e in events if e["event"] == "run_end"), None)
+    if start is None:
+        lines, jobs = ["run %s: no run_start line" % events[0]["run"]], []
+    else:
+        lines = ["run %s (%s): model %s, %sx%s, up to %s redo round(s), pass score %s, judge with seed %s, story "
+                 "server was %s" % (start["run"], start.get("ts"), start.get("model_id"), start.get("width"),
+                                    start.get("height"), start.get("rounds"), start.get("pass_score"),
+                                    "yes" if start.get("judge_with_seed") else "no", start.get("vlm_original_state"))]
+        jobs = start.get("jobs") or []
+    ns = [job.get("n") for job in jobs]
+    for e in events:
+        if e["event"] in ("judge", "not_judged", "decision") and e.get("n") not in ns:
+            ns.append(e.get("n"))
+    by_n = dict((job.get("n"), job) for job in jobs)
+    judged = set((e.get("n"), e.get("round")) for e in events if e["event"] == "judge")
+    redone = {}
+    for e in events:
+        if e["event"] == "redo_end":
+            for key, result in (e.get("results") or {}).items():
+                redone[(e.get("round"), key)] = result
+    finals = dict((x.get("n"), x) for x in end.get("summary") or []) if end is not None else {}
+    for n in ns:
+        job = by_n.get(n)
+        lines.append("job %s: seed %s -> %s" % (n, job.get("seed"), job.get("output_path")) if job else "job %s" % n)
+        for e in events:
+            kind, r = e["event"], e.get("round")
+            if kind == "judge" and e.get("n") == n:
+                v = e.get("verdict")
+                if v:
+                    lines.append("  round %s: score %s: %s -- %s (%s s%s)" % (
+                        r, v.get("score"), _defects_text(v.get("defects") or []), v.get("reason") or "-",
+                        e.get("seconds"), _replies_note(e)))
+                else:
+                    lines.append("  round %s: judge failed: %s (%s s%s)" % (r, e.get("error"), e.get("seconds"),
+                                                                             _replies_note(e)))
+            elif kind == "not_judged" and e.get("n") == n and (n, r) not in judged:
+                lines.append("  round %s: not judged: %s" % (r, e.get("reason")))
+            elif kind == "decision" and e.get("n") == n:
+                if e.get("installed"):
+                    how = "new best, installed"
+                elif e.get("became_best"):
+                    how = "new best"
+                else:
+                    how = "best stays %s" % e.get("previous_best_score")
+                lines.append("  round %s: decision %s (%s)" % (r, e.get("status_after"), how))
+            elif kind == "redo_start" and str(n) in (e.get("seeds") or {}):
+                lines.append("  round %s: redo with seed %s: %s" % (r, e["seeds"][str(n)],
+                                                                    redone.get((r, str(n)), "no result")))
+        final = finals.get(n)
+        if final is None:
+            continue
+        if final.get("status") == "unjudged":
+            lines.append("  final: unjudged, seed %s" % final.get("seed_used"))
+        else:
+            lines.append("  final: %s, score %s from round %s, seed %s" % (
+                final.get("status"), final.get("score"), final.get("winning_round"), final.get("seed_used")))
+    starts = dict((e.get("round"), e) for e in events if e["event"] == "redo_start")
+    ends = dict((e.get("round"), e) for e in events if e["event"] == "redo_end")
+    for r in sorted(set(starts) | set(ends)):
+        s, e = starts.get(r), ends.get(r)
+        if s is None:
+            lines.append("redo round %s: %s" % (r, e.get("failure")))
+            continue
+        failure = "no result" if e is None else e.get("failure") or "none"
+        lines.append("redo round %s: jobs %s; waited %s s for memory; failure: %s" % (
+            r, ", ".join(str(x) for x in s.get("jobs") or []), s.get("memory_wait_seconds"), failure))
+    for e in events:
+        if e["event"] == "vlm":
+            lines.append("vlm: %s: %s" % (e.get("action"), e.get("detail")))
+    if end is None:
+        lines.append("end: no run_end line (the run did not finish)")
+    else:
+        counts = end.get("counts") or {}
+        lines.append("end: %s passed, %s flagged, %s unjudged; %s redo round(s) run; %s s%s" % (
+            counts.get("passed"), counts.get("flagged"), counts.get("unjudged"), end.get("redo_rounds_run"),
+            end.get("seconds"), "; interrupted" if end.get("interrupted") else ""))
+    return lines
+
+
+def _log_main(args):
+    path = os.path.join(args.path, ic.CRITIC_LOG) if os.path.isdir(args.path) else args.path
+    if not os.path.isfile(path):
+        print("Error: no critic log at %s" % path, file=sys.stderr)
+        return 2
+    try:
+        rows = _read_log(path)
+    except ValueError as e:
+        print("Error: %s" % e, file=sys.stderr)
+        return 2
+    if not rows:
+        print("Error: %s has no critic log events" % path, file=sys.stderr)
+        return 2
+    runs = []
+    for _raw, event in rows:
+        if event["run"] not in runs:
+            runs.append(event["run"])
+    run = runs[-1] if args.run is None else args.run
+    if run not in runs:
+        print("Error: no run %s in %s; its runs: %s" % (run, path, ", ".join(runs)), file=sys.stderr)
+        return 2
+    picked = [(raw, event) for raw, event in rows if event["run"] == run]
+    if args.json:
+        for raw, _event in picked:
+            print(raw)
+    else:
+        for line in _timeline([event for _raw, event in picked]):
+            print(line)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="image-critic", description="Score images for broken bodies with the "
                                      "local VLM, to calibrate image_critic.PASS_SCORE.")
@@ -34,7 +178,13 @@ def main(argv=None):
     score.add_argument("--seed", default=None, metavar="PATH")
     score.add_argument("--pass-score", dest="pass_score", type=int, default=ic.PASS_SCORE, metavar="N")
     score.add_argument("--json", action="store_true")
+    log = sub.add_parser("log", help="print one run of a critic log as a per-job timeline")
+    log.add_argument("path", metavar="PATH")
+    log.add_argument("--run", default=None, metavar="RUN")
+    log.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.cmd == "log":
+        return _log_main(args)
     if not 1 <= args.pass_score <= 10:
         print("Error: --pass-score must be an integer from 1 to 10", file=sys.stderr)
         return 2

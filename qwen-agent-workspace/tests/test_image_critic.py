@@ -378,7 +378,7 @@ def test_ict5_only_the_failed_job_is_redone_in_order(env, capsys):
         ("vlm_call", env.attempt(two, 1)), ("story_server", "stop")]
     assert _read(two["output_path"]) == b"img:2:%d" % seed
     assert _read(env.attempt(two, 0)) == b"img:2:12"
-    assert sorted(os.listdir(critic)) == ["cand_02.r0.png", "cand_02.r1.png"]
+    assert sorted(os.listdir(critic)) == ["cand_02.r0.png", "cand_02.r1.png", "critic-log.jsonl"]
     assert env.bests == [(2, two["output_path"])]
     assert env.block(2) == {"status": "passed", "score": 8, "defects": [], "reason": "fixed", "seed_used": seed,
                             "pass_score": 7, "attempts": [_att(0, 12, 3, ["fused left hand"]), _att(1, seed, 8)]}
@@ -751,3 +751,538 @@ def test_ict13_import_hygiene(tmp_path):
     assert re.findall(r"^(?:import|from)\s+([A-Za-z_][\w.]*)", cli, re.M) == [
         "argparse", "json", "os", "sys", "image_critic"]
     assert os.stat(os.path.join(WS, "bin", "image-critic")).st_mode & 0o111 == 0o111
+
+
+# --- ICL: the critic log (image_critic module docstring) and bin/image-critic log ---------------------------------
+
+TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+RUN_RE = re.compile(r"^\d{8}T\d{6}Z-%d-\d+$" % os.getpid())
+STARTED = "started with bin/story-server-restore mlx-vision --wait"
+STOPPED_0 = "bin/story-server stop exited 0"
+REDO_DOWN = "stopped for the Qwen redo"
+UNPARSEABLE = "unparseable: no JSON object found in text"
+
+
+def _log_path(env):
+    return os.path.join(env.work, "critic", "critic-log.jsonl")
+
+
+def _raw_events(env):
+    with open(_log_path(env), encoding="utf-8") as f:
+        text = f.read()
+    assert text.endswith("\n")
+    return [json.loads(line) for line in text.splitlines()]
+
+
+def _events(env):
+    """The critic log of env's newest work dir: one run, each line's ts, run and timings checked, then removed."""
+    events = _raw_events(env)
+    assert len(set(e["run"] for e in events)) == 1
+    for e in events:
+        assert list(e)[:3] == ["ts", "run", "event"], e
+        assert TS_RE.match(e.pop("ts")) and RUN_RE.match(e.pop("run")), e
+        for key in ("seconds", "memory_wait_seconds"):
+            if key in e:
+                assert isinstance(e.pop(key), float), e
+    return events
+
+
+def _logs(root):
+    return [os.path.join(d, name) for d, _dirs, names in os.walk(root) for name in names if name == "critic-log.jsonl"]
+
+
+def _v(score, defects=(), reason="r"):
+    """A parsed verdict."""
+    return {"score": score, "defects": list(defects), "reason": reason}
+
+
+def _start(jobs, rounds=2, state="STOPPED"):
+    return {"event": "run_start", "model_id": "qwen21-q4", "rounds": rounds, "pass_score": 7, "judge_with_seed": False,
+            "judge_prompt": JUDGE_PROMPT, "jobs": [{"n": j["n"], "seed": j["seed"], "output_path": j["output_path"],
+                                                     "source": j["source"]} for j in jobs],
+            "width": 64, "height": 64, "vlm_original_state": state}
+
+
+def _vlm(action, detail):
+    return {"event": "vlm", "action": action, "detail": detail}
+
+
+def _judge(n, r, path, seed, replies, v=None, error=None):
+    return {"event": "judge", "n": n, "round": r, "attempt_file": path, "seed": seed, "replies": replies,
+            "verdict": v, "error": error}
+
+
+def _decision(n, r, score, previous, became, status, installed_path=None):
+    return {"event": "decision", "n": n, "round": r, "score": score, "previous_best_score": previous,
+            "became_best": became, "installed": installed_path is not None, "installed_path": installed_path,
+            "status_after": status}
+
+
+def _not_judged(n, r, reason):
+    return {"event": "not_judged", "n": n, "round": r, "reason": reason}
+
+
+def _end(summary, counts, redo_runs, interrupted=False):
+    return {"event": "run_end", "summary": [{"n": n, "status": status, "score": score, "winning_round": won,
+                                             "seed_used": seed} for n, status, score, won, seed in summary],
+            "counts": dict(zip(("passed", "flagged", "unjudged"), counts)), "redo_rounds_run": redo_runs,
+            "interrupted": interrupted}
+
+
+def test_icl1_every_image_passes_in_round_0(env):
+    jobs = env.jobs(2)
+    for job in jobs:
+        env.cd.replies[job["output_path"]] = [verdict(8)]
+    env.run(jobs)
+    assert _events(env) == [
+        _start(jobs), _vlm("up", STARTED),
+        _judge(1, 0, jobs[0]["output_path"], 11, [verdict(8)], _v(8)), _decision(1, 0, 8, None, True, "passed"),
+        _judge(2, 0, jobs[1]["output_path"], 12, [verdict(8)], _v(8)), _decision(2, 0, 8, None, True, "passed"),
+        _vlm("restore", STOPPED_0),
+        _end([(1, "passed", 8, 0, 11), (2, "passed", 8, 0, 12)], (2, 0, 0), 0)]
+
+
+def test_icl2_a_redo_that_wins(env):
+    (job,) = env.jobs(1)
+    seed = ic.critic_seed(11, 1, 1)
+    r1 = env.attempt(job, 1)
+    env.cd.replies.update({job["output_path"]: [verdict(3, ["fused left hand"])], r1: [verdict(8, [], "fixed")]})
+    env.run([job])
+    assert _events(env) == [
+        _start([job]), _vlm("up", STARTED),
+        _judge(1, 0, job["output_path"], 11, [verdict(3, ["fused left hand"])], _v(3, ["fused left hand"])),
+        _decision(1, 0, 3, None, True, "redo"),
+        _vlm("down", REDO_DOWN),
+        {"event": "redo_start", "round": 1, "jobs": [1], "seeds": {"1": seed}},
+        {"event": "redo_end", "round": 1, "results": {"1": "ok"}, "failure": None},
+        _vlm("up", STARTED),
+        _judge(1, 1, r1, seed, [verdict(8, [], "fixed")], _v(8, [], "fixed")),
+        _decision(1, 1, 8, 3, True, "passed", job["output_path"]),
+        _vlm("restore", STOPPED_0),
+        _end([(1, "passed", 8, 1, seed)], (1, 0, 0), 1)]
+
+
+def test_icl3_a_redo_that_loses_and_a_blocked_redo(env):
+    jobs = env.jobs(2)
+    one, two = jobs
+    s1, s2 = ic.critic_seed(11, 1, 1), ic.critic_seed(12, 1, 2)
+    env.qe.outcomes[(2, s2)] = "blocked"
+    env.cd.replies.update({one["output_path"]: [verdict(3, ["x"])], two["output_path"]: [verdict(4, ["y"])],
+                           env.attempt(one, 1): [verdict(2, ["z"])]})
+    env.run(jobs, rounds=1)
+    assert _read(one["output_path"]) == b"img:1:11"
+    assert _events(env) == [
+        _start(jobs, rounds=1), _vlm("up", STARTED),
+        _judge(1, 0, one["output_path"], 11, [verdict(3, ["x"])], _v(3, ["x"])),
+        _decision(1, 0, 3, None, True, "redo"),
+        _judge(2, 0, two["output_path"], 12, [verdict(4, ["y"])], _v(4, ["y"])),
+        _decision(2, 0, 4, None, True, "redo"),
+        _vlm("down", REDO_DOWN),
+        {"event": "redo_start", "round": 1, "jobs": [1, 2], "seeds": {"1": s1, "2": s2}},
+        {"event": "redo_end", "round": 1, "results": {"1": "ok", "2": "blocked"}, "failure": None},
+        _vlm("up", STARTED),
+        _judge(1, 1, env.attempt(one, 1), s1, [verdict(2, ["z"])], _v(2, ["z"])),
+        _decision(1, 1, 2, 3, False, "flagged"),
+        _vlm("restore", STOPPED_0),
+        _end([(1, "flagged", 3, 0, 11), (2, "flagged", 4, 0, 12)], (0, 2, 0), 1)]
+
+
+def test_icl4_rejected_replies_are_logged_raw(env):
+    jobs = env.jobs(2)
+    long_defect, long_reason = "a badly fused left hand " * 4, "word " * 80
+    good = json.dumps({"score": 8, "defects": [long_defect], "reason": long_reason})
+    env.cd.replies.update({jobs[0]["output_path"]: ["<think>hmm</think> no json", good],
+                           jobs[1]["output_path"]: ["nope", "still nope"]})
+    env.run(jobs)
+    parsed = ic.parse_verdict(good)
+    assert (len(parsed["defects"][0]), len(parsed["reason"])) == (60, 300)
+    assert _events(env) == [
+        _start(jobs), _vlm("up", STARTED),
+        _judge(1, 0, jobs[0]["output_path"], 11, ["<think>hmm</think> no json", good], parsed),
+        _decision(1, 0, 8, None, True, "passed"),
+        _judge(2, 0, jobs[1]["output_path"], 12, ["nope", "still nope"], None, UNPARSEABLE),
+        _not_judged(2, 0, UNPARSEABLE),
+        _vlm("restore", STOPPED_0),
+        _end([(1, "passed", 8, 0, 11), (2, "unjudged", None, None, 12)], (1, 0, 1), 0)]
+    img = os.path.join(env.tmp, "edit.png")
+    env.cd.replies[img] = ["x", verdict(9)]
+    trace = []
+    assert ic.judge_image(img, trace=trace) == _v(9) and trace == ["x", verdict(9)]
+    env.cd.replies[img], env.cd.calls, trace = [OSError("refused")], {}, []
+    with pytest.raises(ic.VLMUnavailable):
+        ic.judge_image(img, trace=trace)
+    assert trace == []
+
+
+def test_icl5_the_vlm_is_unavailable_or_hands_off(env):
+    jobs = env.jobs(2, "a")
+    env.cd.restore_rc = 1
+    env.run(jobs)
+    reason = "bin/story-server-restore mlx-vision --wait exited 1"
+    assert _events(env) == [
+        _start(jobs), _vlm("unavailable", reason), _not_judged(1, 0, reason), _not_judged(2, 0, reason),
+        _vlm("restore", STOPPED_0),
+        _end([(1, "unjudged", None, None, 11), (2, "unjudged", None, None, 12)], (0, 0, 2), 0)]
+    env.cd.restore_rc = 0
+    jobs = env.jobs(2, "b")
+    env.cd.replies.update({jobs[0]["output_path"]: [OSError("connection refused")],
+                           jobs[1]["output_path"]: [verdict(9)]})
+    env.run(jobs)
+    reason = "VLM request failed: OSError: connection refused"
+    assert _events(env) == [
+        _start(jobs), _vlm("up", STARTED),
+        _judge(1, 0, jobs[0]["output_path"], 11, [], None, reason), _vlm("unavailable", reason),
+        _not_judged(1, 0, reason), _not_judged(2, 0, reason),
+        _vlm("restore", STOPPED_0),
+        _end([(1, "unjudged", None, None, 11), (2, "unjudged", None, None, 12)], (0, 0, 2), 0)]
+    jobs = env.jobs(2, "c")
+    env.cd.state = "SERVING text"
+    env.run(jobs)
+    assert _events(env) == [
+        _start(jobs, state="SERVING text"), _vlm("hands_off", HANDS_OFF),
+        _not_judged(1, 0, HANDS_OFF), _not_judged(2, 0, HANDS_OFF),
+        _end([(1, "unjudged", None, None, 11), (2, "unjudged", None, None, 12)], (0, 0, 2), 0)]
+
+
+def test_icl6_an_interrupt_ends_the_log_with_run_end_interrupted(env):
+    jobs = env.jobs(2, "a")
+    two = jobs[1]
+    seed = ic.critic_seed(12, 1, 2)
+    env.cd.replies.update({jobs[0]["output_path"]: [verdict(8)], two["output_path"]: [verdict(3)],
+                           env.attempt(two, 1): [KeyboardInterrupt()]})
+    with pytest.raises(KeyboardInterrupt):
+        env.run(jobs)
+    assert _events(env) == [
+        _start(jobs), _vlm("up", STARTED),
+        _judge(1, 0, jobs[0]["output_path"], 11, [verdict(8)], _v(8)), _decision(1, 0, 8, None, True, "passed"),
+        _judge(2, 0, two["output_path"], 12, [verdict(3)], _v(3)), _decision(2, 0, 3, None, True, "redo"),
+        _vlm("down", REDO_DOWN),
+        {"event": "redo_start", "round": 1, "jobs": [2], "seeds": {"2": seed}},
+        {"event": "redo_end", "round": 1, "results": {"2": "ok"}, "failure": None},
+        _vlm("up", STARTED),
+        _vlm("restore", "interrupted; bin/story-server stop started in its own session"),
+        _end([(1, "passed", 8, 0, 11), (2, "flagged", 3, 0, 12)], (1, 1, 0), 1, interrupted=True)]
+    jobs = env.jobs(1, "b")
+    env.cd.replies[jobs[0]["output_path"]] = [verdict(8)]
+
+    def broken(n, block):
+        raise RuntimeError("record write failed")
+
+    with pytest.raises(RuntimeError, match="^record write failed$"):
+        env.run(jobs, on_verdict=broken)
+    assert [e["event"] for e in _events(env)] == ["run_start", "vlm", "judge", "decision", "vlm"]
+
+
+def test_icl7_a_second_run_appends(env):
+    jobs = env.jobs(1)
+    env.cd.replies[jobs[0]["output_path"]] = [verdict(8), verdict(9)]
+    env.run(jobs)
+    first = _read(_log_path(env))
+    env.run(jobs)
+    both = _read(_log_path(env))
+    assert both.startswith(first) and len(both) > len(first)
+    events = _raw_events(env)
+    a, b = events[0]["run"], events[-1]["run"]
+    assert a != b and RUN_RE.match(a) and RUN_RE.match(b)
+    assert [e["run"] for e in events] == [a] * 6 + [b] * 6
+    assert [e["event"] for e in events[6:]] == ["run_start", "vlm", "judge", "decision", "vlm", "run_end"]
+    assert events[8]["verdict"]["score"] == 9
+
+
+def test_icl8_a_log_that_cannot_be_written_changes_nothing(env, monkeypatch, capsys):
+    def run(sub):
+        jobs = env.jobs(2, sub)
+        env.cd.replies.update({jobs[0]["output_path"]: [verdict(3, ["x"])], jobs[1]["output_path"]: [verdict(8)],
+                               env.attempt(jobs[0], 1): [verdict(9)]})
+        del env.verdicts[:]
+        del env.bests[:]
+        got = env.run(jobs)
+        outcome = ([(r["n"], r["status"]) for r in got[0]], got[1], list(env.verdicts), [n for n, _p in env.bests],
+                   [_read(j["output_path"]) for j in jobs])
+        return outcome, _lines(capsys)
+
+    def refuse(*args, **kwargs):
+        raise OSError("disk full")
+
+    want, want_out = run("a")
+    assert os.path.isfile(_log_path(env)) and want[3] == [1]
+    with monkeypatch.context() as m:
+        m.setattr(ic, "open", refuse, raising=False)
+        got, out = run("b")
+    warning = ("critic: warning: cannot write the critic log %s (OSError: disk full); continuing without it"
+               % _log_path(env))
+    assert got == want and not os.path.exists(_log_path(env))
+    assert out.count(warning) == 1 and [line for line in out if line != warning] == want_out
+    with monkeypatch.context() as m:
+        m.setattr(os, "fsync", refuse)
+        got, out = run("c")
+    warning = ("critic: warning: cannot write the critic log %s (OSError: disk full); continuing without it"
+               % _log_path(env))
+    assert got == want
+    assert out.count(warning) == 1 and [line for line in out if line != warning] == want_out
+    assert [e["event"] for e in _raw_events(env)] == ["run_start"]
+
+
+def test_icl9_no_log_without_a_judge_phase(env):
+    jobs = env.jobs(2, "a")
+    env.qe.failure[0] = "Fake child exited 1: boom"
+    env.run(jobs)
+    jobs = env.jobs(2, "b")
+    env.qe.outcomes.update({(1, 11): "blocked", (2, 12): "blocked"})
+    env.run(jobs)
+    (img,) = _files(env, "edit.png")
+    env.cd.up = True
+    env.cd.replies[img] = [verdict(8), verdict(8)]
+    ic.judge_image(img)
+    assert _cli().main(["score", img]) == 0
+    assert _logs(env.tmp) == []
+
+
+RUN_A = "20261128T100000Z-100-1"
+RUN_B = "20261128T101500Z-200-1"
+RUN_C = "20261128T103000Z-300-1"
+HAND_SPACED = ('{"run": "%s",   "ts": "2026-11-28T10:15:20Z", "event": "redo_end", "round": 1, '
+               '"results": {"2": "blocked", "1": "ok", "4": "ok"}, "failure": null}' % RUN_B)
+
+
+def _fixture_lines():
+    """A critic log of three runs as CriticLog writes them; run B's redo_end line is HAND_SPACED (other key order and
+    spacing), so a passthrough that re-encodes would change it."""
+    def ev(ts, run, event, **fields):
+        record = {"ts": "2026-11-28T" + ts + "Z", "run": run, "event": event}
+        record.update(fields)
+        return json.dumps(record)
+
+    def job(n, seed, d, name="cand_%02d"):
+        return {"n": n, "seed": seed, "output_path": "/w/%s/%s.png" % (d, name % n),
+                "source": "/w/%s/work/source.png" % d}
+
+    def start(ts, run, rounds, jobs, state):
+        return ev(ts, run, "run_start", model_id="qwen21-q4", rounds=rounds, pass_score=7, judge_with_seed=False,
+                  judge_prompt=JUDGE_PROMPT, jobs=jobs, width=1024, height=576, vlm_original_state=state)
+
+    def judge(ts, run, n, r, path, seed, seconds, replies, v=None, error=None):
+        return ev(ts, run, "judge", n=n, round=r, attempt_file=path, seed=seed, seconds=seconds, replies=replies,
+                  verdict=v, error=error)
+
+    def decision(ts, run, n, r, score, previous, became, status, installed_path=None):
+        return ev(ts, run, "decision", n=n, round=r, score=score, previous_best_score=previous, became_best=became,
+                  installed=installed_path is not None, installed_path=installed_path, status_after=status)
+
+    def vlm(ts, run, action, detail):
+        return ev(ts, run, "vlm", action=action, detail=detail)
+
+    def end(ts, run, summary, counts, redo_runs, seconds, interrupted=False):
+        return ev(ts, run, "run_end", summary=[{"n": n, "status": status, "score": score, "winning_round": won,
+                                                "seed_used": seed} for n, status, score, won, seed in summary],
+                  counts=dict(zip(("passed", "flagged", "unjudged"), counts)), redo_rounds_run=redo_runs,
+                  interrupted=interrupted, seconds=seconds)
+
+    a, b, c = RUN_A, RUN_B, RUN_C
+    down3 = "bin/story-server stop exited 3"
+    lost = "VLM request failed: OSError: connection refused"
+    return [
+        start("10:00:00", a, 2, [job(1, 11, "a")], "STOPPED"),
+        vlm("10:00:01", a, "up", STARTED),
+        judge("10:00:05", a, 1, 0, "/w/a/cand_01.png", 11, 2.5, [verdict(3, ["extra finger"], "Six fingers.")],
+              _v(3, ["extra finger"], "Six fingers.")),
+        decision("10:00:05", a, 1, 0, 3, None, True, "redo"),
+        vlm("10:00:06", a, "down", down3),
+        ev("10:00:06", a, "redo_end", round=1, results={}, failure="not run: " + down3),
+        vlm("10:00:07", a, "restore", STOPPED_0),
+        end("10:00:07", a, [(1, "flagged", 3, 0, 11)], (0, 1, 0), 0, 7.25),
+        start("10:15:00", b, 1, [job(1, 11, "b"), job(2, 12, "b"), job(3, 13, "b"), job(4, 14, "b")],
+              "SERVING mlx-vision"),
+        vlm("10:15:00", b, "up", "already serving"),
+        judge("10:15:03", b, 1, 0, "/w/b/cand_01.png", 11, 3.0, [verdict(3, ["fused left hand"], "One hand is fused.")],
+              _v(3, ["fused left hand"], "One hand is fused.")),
+        decision("10:15:03", b, 1, 0, 3, None, True, "redo"),
+        judge("10:15:06", b, 2, 0, "/w/b/cand_02.png", 12, 2.75, [verdict(4, ["melted arm"], "")],
+              _v(4, ["melted arm"], "")),
+        decision("10:15:06", b, 2, 0, 4, None, True, "redo"),
+        judge("10:15:12", b, 3, 0, "/w/b/cand_03.png", 13, 6.5, ["no json", "still no json"], None, UNPARSEABLE),
+        ev("10:15:12", b, "not_judged", n=3, round=0, reason=UNPARSEABLE),
+        judge("10:15:15", b, 4, 0, "/w/b/cand_04.png", 14, 2.0, [verdict(5, ["warped face"], "The face is warped.")],
+              _v(5, ["warped face"], "The face is warped.")),
+        decision("10:15:15", b, 4, 0, 5, None, True, "redo"),
+        vlm("10:15:16", b, "down", REDO_DOWN),
+        ev("10:15:17", b, "redo_start", round=1, jobs=[1, 2, 4], seeds={"1": 1111, "2": 2222, "4": 4444},
+           memory_wait_seconds=0.5),
+        HAND_SPACED,
+        vlm("10:16:00", b, "up", STARTED),
+        judge("10:16:04", b, 1, 1, "/w/b/work/critic/cand_01.r1.png", 1111, 4.0, ["nope", verdict(8, [], "Fixed.")],
+              _v(8, [], "Fixed.")),
+        decision("10:16:04", b, 1, 1, 8, 3, True, "passed", "/w/b/cand_01.png"),
+        judge("10:16:07", b, 4, 1, "/w/b/work/critic/cand_04.r1.png", 4444, 3.25, [verdict(3, ["x"], "Worse.")],
+              _v(3, ["x"], "Worse.")),
+        decision("10:16:07", b, 4, 1, 3, 5, False, "flagged"),
+        vlm("10:16:08", b, "restore", "bin/story-server-restore mlx-vision started in the background"),
+        end("10:16:08", b, [(1, "passed", 8, 1, 1111), (2, "flagged", 4, 0, 12), (3, "unjudged", None, None, 13),
+                            (4, "flagged", 5, 0, 14)], (1, 2, 1), 1, 68.5),
+        start("10:30:00", c, 2, [job(1, 5, "c", "panel_%02d"), job(2, 5, "c", "panel_%02d"),
+                                 job(3, 5, "c", "panel_%02d")], "STOPPED"),
+        vlm("10:30:01", c, "up", STARTED),
+        judge("10:30:03", c, 1, 0, "/w/c/panel_01.png", 5, 1.25, [verdict(2, ["doubled face", "extra arm"],
+                                                                          "Two faces.")],
+              _v(2, ["doubled face", "extra arm"], "Two faces.")),
+        decision("10:30:03", c, 1, 0, 2, None, True, "redo"),
+        judge("10:30:05", c, 2, 0, "/w/c/panel_02.png", 5, 0.75, [], None, lost),
+        vlm("10:30:05", c, "unavailable", lost),
+        ev("10:30:05", c, "not_judged", n=2, round=0, reason=lost),
+        ev("10:30:05", c, "not_judged", n=3, round=0, reason=lost),
+    ]
+
+
+GOLDEN_A = [
+    "run %s (2026-11-28T10:00:00Z): model qwen21-q4, 1024x576, up to 2 redo round(s), pass score 7, judge with seed "
+    "no, story server was STOPPED" % RUN_A,
+    "job 1: seed 11 -> /w/a/cand_01.png",
+    "  round 0: score 3: extra finger -- Six fingers. (2.5 s)",
+    "  round 0: decision redo (new best)",
+    "  final: flagged, score 3 from round 0, seed 11",
+    "redo round 1: not run: bin/story-server stop exited 3",
+    "vlm: up: started with bin/story-server-restore mlx-vision --wait",
+    "vlm: down: bin/story-server stop exited 3",
+    "vlm: restore: bin/story-server stop exited 0",
+    "end: 0 passed, 1 flagged, 0 unjudged; 0 redo round(s) run; 7.25 s",
+]
+GOLDEN_B = [
+    "run %s (2026-11-28T10:15:00Z): model qwen21-q4, 1024x576, up to 1 redo round(s), pass score 7, judge with seed "
+    "no, story server was SERVING mlx-vision" % RUN_B,
+    "job 1: seed 11 -> /w/b/cand_01.png",
+    "  round 0: score 3: fused left hand -- One hand is fused. (3.0 s)",
+    "  round 0: decision redo (new best)",
+    "  round 1: redo with seed 1111: ok",
+    "  round 1: score 8: no defect named -- Fixed. (4.0 s, 2 replies)",
+    "  round 1: decision passed (new best, installed)",
+    "  final: passed, score 8 from round 1, seed 1111",
+    "job 2: seed 12 -> /w/b/cand_02.png",
+    "  round 0: score 4: melted arm -- - (2.75 s)",
+    "  round 0: decision redo (new best)",
+    "  round 1: redo with seed 2222: blocked",
+    "  final: flagged, score 4 from round 0, seed 12",
+    "job 3: seed 13 -> /w/b/cand_03.png",
+    "  round 0: judge failed: unparseable: no JSON object found in text (6.5 s, 2 replies)",
+    "  final: unjudged, seed 13",
+    "job 4: seed 14 -> /w/b/cand_04.png",
+    "  round 0: score 5: warped face -- The face is warped. (2.0 s)",
+    "  round 0: decision redo (new best)",
+    "  round 1: redo with seed 4444: ok",
+    "  round 1: score 3: x -- Worse. (3.25 s)",
+    "  round 1: decision flagged (best stays 5)",
+    "  final: flagged, score 5 from round 0, seed 14",
+    "redo round 1: jobs 1, 2, 4; waited 0.5 s for memory; failure: none",
+    "vlm: up: already serving",
+    "vlm: down: stopped for the Qwen redo",
+    "vlm: up: started with bin/story-server-restore mlx-vision --wait",
+    "vlm: restore: bin/story-server-restore mlx-vision started in the background",
+    "end: 1 passed, 2 flagged, 1 unjudged; 1 redo round(s) run; 68.5 s",
+]
+GOLDEN_C = [
+    "run %s (2026-11-28T10:30:00Z): model qwen21-q4, 1024x576, up to 2 redo round(s), pass score 7, judge with seed "
+    "no, story server was STOPPED" % RUN_C,
+    "job 1: seed 5 -> /w/c/panel_01.png",
+    "  round 0: score 2: doubled face; extra arm -- Two faces. (1.25 s)",
+    "  round 0: decision redo (new best)",
+    "job 2: seed 5 -> /w/c/panel_02.png",
+    "  round 0: judge failed: VLM request failed: OSError: connection refused (0.75 s, 0 replies)",
+    "job 3: seed 5 -> /w/c/panel_03.png",
+    "  round 0: not judged: VLM request failed: OSError: connection refused",
+    "vlm: up: started with bin/story-server-restore mlx-vision --wait",
+    "vlm: unavailable: VLM request failed: OSError: connection refused",
+    "end: no run_end line (the run did not finish)",
+]
+
+
+def _write_log(path, lines):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(line + "\n" for line in lines))
+
+
+def _fixture_log(env):
+    """The fixture log at <tmp>/fixture/critic/critic-log.jsonl; returns its critic dir."""
+    critic = os.path.join(env.tmp, "fixture", "critic")
+    os.makedirs(critic)
+    _write_log(os.path.join(critic, "critic-log.jsonl"), _fixture_lines())
+    return critic
+
+
+def test_icl10_the_log_reader_timeline(env, capsys):
+    cli = _cli()
+    critic = _fixture_log(env)
+    assert cli.main(["log", critic]) == 0
+    assert capsys.readouterr().out.splitlines() == GOLDEN_C
+    assert cli.main(["log", os.path.join(critic, "critic-log.jsonl"), "--run", RUN_B]) == 0
+    assert capsys.readouterr().out.splitlines() == GOLDEN_B
+    assert cli.main(["log", critic, "--run", RUN_A]) == 0
+    assert capsys.readouterr().out.splitlines() == GOLDEN_A
+    assert env.log == []
+
+
+def test_icl11_run_filter_and_json_passthrough(env, capsys):
+    cli = _cli()
+    critic = _fixture_log(env)
+    lines = _fixture_lines()
+
+    def of(run):
+        return [line for line in lines if json.loads(line)["run"] == run]
+
+    assert [len(of(run)) for run in (RUN_A, RUN_B, RUN_C)] == [8, 20, 8] and len(lines) == 36
+    assert cli.main(["log", critic, "--json"]) == 0
+    assert capsys.readouterr().out.splitlines() == of(RUN_C)
+    assert cli.main(["log", critic, "--run", RUN_B, "--json"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == of(RUN_B) and HAND_SPACED in out
+    assert cli.main(["log", critic, "--json", "--run", RUN_A]) == 0
+    assert capsys.readouterr().out == "".join(line + "\n" for line in of(RUN_A))
+
+
+def test_icl12_the_log_reader_errors(env, capsys):
+    cli = _cli()
+    critic = os.path.join(env.tmp, "critic")
+    os.makedirs(critic)
+    path = os.path.join(critic, "critic-log.jsonl")
+    missing = os.path.join(env.tmp, "nope.jsonl")
+    for arg, named in ((critic, path), (missing, missing)):
+        assert cli.main(["log", arg]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == "Error: no critic log at %s\n" % named
+    lines = _fixture_lines()
+    not_event = 'is not a critic log event (no "run" or "event")'
+    for bad, number, why in ((lines[:2] + ["not json{"] + lines[2:], 3,
+                              "is not valid JSON: Expecting value: line 1 column 1 (char 0)"),
+                             (lines[:4] + ["", "[1, 2]"], 6, not_event),
+                             ([lines[0], '{"run": "x"}'], 2, not_event),
+                             ([lines[0], '{"run": 7, "event": "vlm"}'], 2, not_event)):
+        _write_log(path, bad)
+        assert cli.main(["log", critic]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == "Error: %s line %d %s\n" % (path, number, why)
+    _write_log(path, ["", "  "])
+    assert cli.main(["log", path]) == 2
+    assert capsys.readouterr().err == "Error: %s has no critic log events\n" % path
+    _write_log(path, lines)
+    assert cli.main(["log", path, "--run", "nope"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == "Error: no run nope in %s; its runs: %s, %s, %s\n" % (
+        path, RUN_A, RUN_B, RUN_C)
+    assert env.log == []
+
+
+def test_icl13_the_score_subcommand_is_unchanged(env, capsys):
+    cli = _cli()
+    a, b = _files(env, "a.png", "b.png")
+    env.cd.up = True
+    env.cd.replies.update({a: [verdict(8, ["small hand"], "fine")], b: [verdict(4, [], "")]})
+    assert cli.main(["score", a, b]) == 0
+    assert capsys.readouterr().out.splitlines() == ["%s: score 8 PASS: small hand -- fine" % a,
+                                                    "%s: score 4 FAIL: no defect named -- -" % b,
+                                                    "pass score 7: 1 pass, 1 fail, 0 unjudged"]
+    assert cli.main(["score", a, "--pass-score", "0"]) == 2
+    assert capsys.readouterr().err == "Error: --pass-score must be an integer from 1 to 10\n"
+    for argv in (["score", a, "--run", "x"], ["log"], ["log", a, "--seed", b]):
+        with pytest.raises(SystemExit) as e:
+            cli.main(argv)
+        assert e.value.code == 2
+    capsys.readouterr()
+    assert _logs(env.tmp) == []
