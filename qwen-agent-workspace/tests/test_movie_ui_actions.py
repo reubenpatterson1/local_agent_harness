@@ -524,13 +524,13 @@ def test_ar7_the_page_has_the_register_button_and_its_wiring():
     assert opened < js.index("    syncActionRegister(a);\n  }\n", opened) < sync < setup
     body = js[sync:js.index("\n  }\n", sync)]
     for text in ('show(btn, a.status === "trained");', 'api("GET", "/api/loras" + wsQuery())',
-                 "if (!S.action || S.action.action.name !== a.name) { return; }",
+                 "Boolean(S.action) && S.action.action.name === a.name",
                  'e.id === "action-" + a.name', '"already in the catalog as action-" + a.name', "btn.disabled = true;"):
         assert text in body, text
     click = js.index('$("#a-register").addEventListener("click", async function () {', setup)
     handler = js[click:js.index("\n    });\n", click)]
     for text in ('api("POST", "/api/actions/" + enc(a.name) + "/register", {ws: S.ws})',
-                 '$("#a-register-out").textContent = res.status === 200 ? runText(res.data.run) : errorText(res);',
+                 'const text = res.status === 200 ? runText(res.data.run)', '$("#a-register-out").textContent = text;',
                  'show($("#a-register-out"), true);', "loadCatalogTable();", "loadCatalog();",
                  "syncActionRegister(a);"):
         assert text in handler, text
@@ -562,3 +562,23 @@ def test_ar8_the_compose_picker_lists_trained_actions_only():
     for text in ('Array.prototype.map.call($("#c-actions").selectedOptions,',
                  'Array.prototype.forEach.call($("#c-actions").options,', 'const pick = cloneControl("#c-actions");'):
         assert js.count(text) == 1, text
+
+
+def test_ar9_the_register_button_ignores_stale_responses():
+    with open(os.path.join(mt.WS, "static", "movie-ui", "app.js"), encoding="utf-8") as f:
+        js = f.read()
+    setup = js.index("function setupActions() {")
+    click = js.index('$("#a-register").addEventListener("click", async function () {', setup)
+    handler = js[click:js.index("\n    });\n", click)]
+    guard = "S.action.action.name !== a.name"
+    assert handler.index('"/register"') < handler.index(guard) < handler.index('$("#a-register-out").textContent')
+    assert handler.count("loadCatalogTable();") == 1 and handler.count("loadCatalog();") == 1
+    assert handler.index("loadCatalogTable();") < handler.index(guard)
+    assert "res.data && res.data.run" in handler
+    sync = js.index("async function syncActionRegister(a) {")
+    body = js[sync:js.index("\n  }\n", sync)]
+    fetch = body.index('api("GET", "/api/loras"')
+    assert body.index("btn.disabled = true;") < fetch
+    assert body.index("if (!current()) { return; }") < body.index("show(btn")
+    assert body.index("if (!current()) { return; }", fetch) > fetch
+    assert body.count("if (!current()) { return; }") == 2
