@@ -798,6 +798,13 @@ def _fields_body(body):
     return fields
 
 
+CHARACTER_ENGINE_KEPT = ("qwen_model and loras apply only to seed-image characters and to descriptor characters "
+                         "created with a Qwen engine; this character was drawn by Z-Image, and Regenerate keeps its "
+                         "image engine")
+LOCATION_ENGINE_KEPT = ("qwen_model and loras apply only to photo locations and to text locations created with a "
+                        "Qwen engine; this location was drawn by Z-Image, and Regenerate keeps its image engine")
+
+
 def _edit_given(body):
     """Qwen edit models QE56: True when a Locations or Characters request names a Qwen edit selection."""
     return body.get("qwen_model") is not None or body.get("loras") is not None
@@ -1533,12 +1540,13 @@ def character_create_errors(body, state):
     if not isinstance(force, bool):
         errors.append("force must be true or false")
     if _edit_given(body):
-        if seed is None:
-            errors.append("qwen_model and loras apply only to seed-image characters")
-        else:
-            error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))[2]
-            if error is not None:
-                errors.append(error)
+        model_id, _loras, error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
+        if error is not None:
+            errors.append(error)
+        elif seed is None:
+            text = seedgen.text_to_image_error(model_id)
+            if text is not None:
+                errors.append(text)
     return errors
 
 
@@ -1569,7 +1577,7 @@ def _h_character_create(self, groups, query, body):
             fields[key] = None
     fields["force"] = body.get("force", False)
     fields["ws"] = real
-    if _edit_given(body) and fields["seed_upload"]:
+    if _edit_given(body):
         model_id, loras, _error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
         text = edit_availability(real, model_id, loras)
         if text is not None:
@@ -1688,12 +1696,17 @@ def _h_character_regenerate(self, groups, query, body):
         library = os.environ.get("CHARACTER_LIBRARY_DIR") or os.path.join(real, "generated", "characters")
         record = lib.read_json(os.path.join(library, groups[0], "character.json"))
         source = record.get("source") if isinstance(record, dict) else None
-        if isinstance(source, dict) and source.get("type") == "descriptor":
-            errors.append("qwen_model and loras apply only to seed-image characters")
+        descriptor = isinstance(source, dict) and source.get("type") == "descriptor"
+        if descriptor and "edit" not in record:
+            errors.append(CHARACTER_ENGINE_KEPT)
         else:
-            error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))[2]
+            model_id, _loras, error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
             if error is not None:
                 errors.append(error)
+            elif descriptor:
+                text = seedgen.text_to_image_error(model_id)
+                if text is not None:
+                    errors.append(text)
     if errors:
         raise ApiError(400, "invalid fields", errors=errors)
     fields = {"ws": real, "name": groups[0], "seed": seed}
@@ -2179,12 +2192,13 @@ def location_create_errors(body, state):
     if not isinstance(body.get("force", False), bool):
         errors.append("force must be true or false")
     if _edit_given(body):
-        if not photos:
-            errors.append("qwen_model and loras apply only to photo locations")
-        else:
-            error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))[2]
-            if error is not None:
-                errors.append(error)
+        model_id, _loras, error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
+        if error is not None:
+            errors.append(error)
+        elif not photos:
+            text = seedgen.text_to_image_error(model_id)
+            if text is not None:
+                errors.append(text)
     return errors
 
 
@@ -2248,7 +2262,7 @@ def _h_location_create(self, groups, query, body):
     fields = {"ws": real, "name": body["name"], "photo_uploads": list(body.get("photo_uploads") or []),
               "description": body.get("description") or None, "trigger": body.get("trigger") or None,
               "seed": body.get("seed"), "force": body.get("force", False)}
-    if _edit_given(body) and fields["photo_uploads"]:
+    if _edit_given(body):
         model_id, loras, _error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
         if len(fields["photo_uploads"]) < LOCATION_MAX_PHOTOS:       # 24 photos: no edit runs
             text = edit_availability(real, model_id, loras)
@@ -2294,12 +2308,17 @@ def _h_location_regenerate(self, groups, query, body):
     if given:
         library = os.environ.get("LOCATION_LIBRARY_DIR") or os.path.join(real, "generated", "locations")
         record = lib.read_json(os.path.join(library, groups[0], "location.json"))
-        if isinstance(record, dict) and record.get("source") == "text":
-            errors.append("qwen_model and loras apply only to photo locations")
+        text_record = isinstance(record, dict) and record.get("source") == "text"
+        if text_record and "edit" not in record:
+            errors.append(LOCATION_ENGINE_KEPT)
         else:
-            error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))[2]
+            model_id, _loras, error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
             if error is not None:
                 errors.append(error)
+            elif text_record:
+                text = seedgen.text_to_image_error(model_id)
+                if text is not None:
+                    errors.append(text)
     if errors:
         raise ApiError(400, "invalid fields", errors=errors)
     fields = {"ws": real, "name": groups[0], "seed": seed, "new_seed": new_seed,

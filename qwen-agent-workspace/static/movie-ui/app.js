@@ -2188,9 +2188,10 @@
         option.disabled = !enabled(id);
       });
       let chosen = state.model;
-      if (!enabled(chosen)) {
+      // Character/location engine spec 2.10.2 (plan R5): a model the family filter does not list is not kept either.
+      if (!enabled(chosen) || ids.indexOf(chosen) < 0) {
         const first = listed.filter(function (m) { return enabled(m.id); })[0];
-        if (enabled(registry.default_model)) { chosen = registry.default_model; }
+        if (enabled(registry.default_model) && ids.indexOf(registry.default_model) >= 0) { chosen = registry.default_model; }
         else if (first) { chosen = first.id; }
       }
       state.model = chosen;
@@ -2270,6 +2271,10 @@
           : "checking models…";
       }
       if (p.state.model === "as-is") { return ""; }
+      const limited = seedQwenEntry(p.state.model);
+      if (p.family && limited && limited.family !== p.family) {
+        return limited.label + " edits a source image and cannot make a picture from text alone; choose a Qwen-Image-2.1 model";
+      }
       if (!models) { return cap.ok === false ? "cannot check the Qwen edit models: " + cap.reason : "checking models…"; }
       const chosen = seedQwenEntry(p.state.model);
       const found = models.qwen.models[p.state.model];
@@ -2716,7 +2721,7 @@
     show($("#ch-force"), res.data.face_problem === true && Boolean(res.data.last_create_fields));
     show($("#ch-train-form"), false);
     $("#ch-status").textContent = res.data.face_problem ? "the last create refused the seed face" : "";
-    if (res.data.character.source.type === "seed_image") {
+    if (res.data.character.source.type === "seed_image" || res.data.character.edit) {
       const e = res.data.character.edit;
       CHARACTER_REGEN_PICKER.select(e ? e.qwen_model.id : "qwen2511-bf16", e ? e.loras.map(function (l) { return {id: l.id, scale: l.scale}; }) : []);
     }
@@ -2732,15 +2737,22 @@
       $("#ch-train-reason").textContent = "fewer than 12 stills kept; regenerate the dataset";
     }
     const seedOn = FOLDER_BOXES.characters.mode() || $("#ch-seed-file").files.length > 0;
+    // Character/location engine spec 2.10.3 (plan R5): a descriptor create may draw its stills with Qwen-Image-2.1.
+    show($("#ch-engine-box"), !seedOn);
+    const textQwen = !seedOn && $("#ch-engine").value === "qwen";
+    CHARACTER_PICKER.family = textQwen ? "qwen21" : null;
     CHARACTER_PICKER.update();
-    show($("#ch-cq-qwen-box"), seedOn);
-    const createReason = seedOn ? CHARACTER_PICKER.reason() : "";
+    show($("#ch-cq-qwen-box"), seedOn || textQwen);
+    const createReason = seedOn || textQwen ? CHARACTER_PICKER.reason() : "";
     $("#ch-cq-reason").textContent = createReason;
     if (createReason) { $("#ch-create").disabled = true; }
-    const seedCharacter = Boolean(S.character && S.character.character.source.type === "seed_image");
+    const record = S.character ? S.character.character : null;
+    const seedCharacter = Boolean(record && record.source.type === "seed_image");
+    const qwenCharacter = Boolean(record && record.source.type === "descriptor" && record.edit);
+    CHARACTER_REGEN_PICKER.family = qwenCharacter ? "qwen21" : null;
     CHARACTER_REGEN_PICKER.update();
-    show($("#ch-rq-qwen-box"), seedCharacter);
-    const regenReason = seedCharacter ? CHARACTER_REGEN_PICKER.reason() : "";
+    show($("#ch-rq-qwen-box"), seedCharacter || qwenCharacter);
+    const regenReason = seedCharacter || qwenCharacter ? CHARACTER_REGEN_PICKER.reason() : "";
     $("#ch-rq-reason").textContent = regenReason;
     $("#ch-regenerate").disabled = Boolean(regenReason);
     // Seed-folder spec SD48: the folder mode of the Characters form.
@@ -2771,10 +2783,11 @@
         $("#ch-create-status").textContent = String(err.message);
         return;
       }
+      const textQwen = !file && $("#ch-engine").value === "qwen";
       body = {ws: S.ws, name: $("#ch-name").value.trim(), phrase: $("#ch-phrase").value.trim(),
               class_noun: textOrNull("#ch-class"), descriptor: file ? null : textOrNull("#ch-descriptor"),
               trigger: textOrNull("#ch-trigger"), seed: numberOrNull("#ch-seed"), seed_upload: seed, force: false,
-              qwen_model: file ? CHARACTER_PICKER.selection().model : null, loras: file ? CHARACTER_PICKER.selection().loras : null};
+              qwen_model: file || textQwen ? CHARACTER_PICKER.selection().model : null, loras: file || textQwen ? CHARACTER_PICKER.selection().loras : null};
     }
     body.ws = S.ws;
     const res = await api("POST", "/api/characters", body);
@@ -2794,6 +2807,7 @@
     CHARACTER_PICKER.listen(updateCharacterButtons);
     CHARACTER_REGEN_PICKER.listen(updateCharacterButtons);
     $("#ch-seed-file").addEventListener("change", updateCharacterButtons);
+    $("#ch-engine").addEventListener("change", updateCharacterButtons);
     const charactersBox = FOLDER_BOXES.characters;
     part(charactersBox, "choose").addEventListener("click", function () { part(charactersBox, "file").click(); });
     part(charactersBox, "file").addEventListener("change", function () { onFolderPick(charactersBox); });
@@ -2809,7 +2823,7 @@
                                   : "Regenerate the dataset of " + name + "?";
       if (!(await askConfirm(confirmText))) { return; }
       const body = withSeed ? {ws: S.ws, seed: seedValue} : {ws: S.ws};
-      if (S.character.character.source.type === "seed_image") {
+      if (S.character.character.source.type === "seed_image" || S.character.character.edit) {
         const pick = CHARACTER_REGEN_PICKER.selection();
         body.qwen_model = pick.model;
         body.loras = pick.loras;
@@ -2924,7 +2938,7 @@
       });
     }
     $("#lo-status").textContent = "";
-    if (loc.source === "photos") {
+    if (loc.source === "photos" || loc.edit) {
       const e = loc.edit;
       LOCATION_REGEN_PICKER.select(e ? e.qwen_model.id : "qwen2511-bf16", e ? e.loras.map(function (l) { return {id: l.id, scale: l.scale}; }) : []);
     }
@@ -2944,17 +2958,25 @@
       $("#lo-train-reason").textContent = "fewer than 12 stills kept; regenerate the dataset";
     }
     const photosOn = photos > 0;
+    // Character/location engine spec 2.10.4 (plan R5): a text create may draw its stills with Qwen-Image-2.1.
+    show($("#lo-engine-box"), !photosOn);
+    const textQwen = !photosOn && $("#lo-engine").value === "qwen";
+    LOCATION_PICKER.family = textQwen ? "qwen21" : null;
     LOCATION_PICKER.update();
-    show($("#lo-cq-qwen-box"), photosOn);
-    const createReason = photosOn ? LOCATION_PICKER.reason() : "";
+    show($("#lo-cq-qwen-box"), photosOn || textQwen);
+    const createReason = photosOn || textQwen ? LOCATION_PICKER.reason() : "";
     $("#lo-cq-reason").textContent = createReason;
     if (createReason) { $("#lo-create").disabled = true; }
-    const photoLocation = Boolean(S.location && S.location.location.source === "photos");
+    const loc = S.location ? S.location.location : null;
+    const photoLocation = Boolean(loc && loc.source === "photos");
+    const qwenLocation = Boolean(loc && loc.source === "text" && loc.edit);
+    LOCATION_REGEN_PICKER.family = qwenLocation ? "qwen21" : null;
     LOCATION_REGEN_PICKER.update();
-    show($("#lo-rq-qwen-box"), photoLocation);
-    const regenReason = photoLocation ? LOCATION_REGEN_PICKER.reason() : "";
+    show($("#lo-rq-qwen-box"), photoLocation || qwenLocation);
+    const regenReason = photoLocation || qwenLocation ? LOCATION_REGEN_PICKER.reason() : "";
     $("#lo-rq-reason").textContent = regenReason;
     $("#lo-regen").disabled = Boolean(regenReason);
+    $("#lo-desc-save").disabled = qwenLocation && Boolean(regenReason);
   }
 
   async function createLocation() {
@@ -2970,10 +2992,11 @@
       status.textContent = String(err.message);
       return;
     }
+    const textQwen = !uploads.length && $("#lo-engine").value === "qwen";
     const res = await api("POST", "/api/locations", {ws: S.ws, name: $("#lo-name").value.trim(),
       description: oneLine("#lo-description") || null, photo_uploads: uploads, trigger: textOrNull("#lo-trigger"),
       seed: numberOrNull("#lo-seed"), force: false,
-      qwen_model: uploads.length ? LOCATION_PICKER.selection().model : null, loras: uploads.length ? LOCATION_PICKER.selection().loras : null});
+      qwen_model: uploads.length || textQwen ? LOCATION_PICKER.selection().model : null, loras: uploads.length || textQwen ? LOCATION_PICKER.selection().loras : null});
     status.textContent = res.status === 201 ? "queued job " + res.data.job.id : errorText(res);
     if (res.status === 201) { pollJobs(); }
   }
@@ -2982,6 +3005,7 @@
     $("#lo-name").addEventListener("input", updateLocationButtons);
     $("#lo-description").addEventListener("input", updateLocationButtons);
     $("#lo-photos").addEventListener("change", updateLocationButtons);
+    $("#lo-engine").addEventListener("change", updateLocationButtons);
     LOCATION_PICKER.listen(updateLocationButtons);
     LOCATION_REGEN_PICKER.listen(updateLocationButtons);
     $("#lo-create").addEventListener("click", createLocation);
@@ -2991,10 +3015,11 @@
       const loc = S.location.location;
       if (loc.source !== "photos" &&
           !(await askConfirm("Regenerate the dataset of " + loc.name + " with this description?" + loraLossNote(loc)))) { return; }
+      const regen = {ws: S.ws, description: oneLine("#lo-desc-edit"), force: $("#lo-force").checked};
+      if (loc.source === "text" && loc.edit) { const pick = LOCATION_REGEN_PICKER.selection(); regen.qwen_model = pick.model; regen.loras = pick.loras; }
       const res = loc.source === "photos"
         ? await api("PATCH", "/api/locations/" + enc(loc.name), {ws: S.ws, description: oneLine("#lo-desc-edit")})
-        : await api("POST", "/api/locations/" + enc(loc.name) + "/regenerate",
-                    {ws: S.ws, description: oneLine("#lo-desc-edit"), force: $("#lo-force").checked});
+        : await api("POST", "/api/locations/" + enc(loc.name) + "/regenerate", regen);
       $("#lo-status").textContent = res.status === 200 ? "description saved"
         : res.status === 201 ? "queued job " + res.data.job.id : errorText(res);
       if (res.status === 200) { await openLocation(loc.name); $("#lo-status").textContent = "description saved"; loadLocations(); }
@@ -3004,7 +3029,7 @@
       const name = S.location.location.name;
       if (!(await askConfirm("Regenerate the dataset of " + name + " with a new seed?" + loraLossNote(S.location.location)))) { return; }
       const body = {ws: S.ws, new_seed: true, force: $("#lo-force").checked};
-      if (S.location.location.source === "photos") {
+      if (S.location.location.source === "photos" || S.location.location.edit) {
         const pick = LOCATION_REGEN_PICKER.selection();
         body.qwen_model = pick.model;
         body.loras = pick.loras;

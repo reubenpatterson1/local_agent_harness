@@ -307,8 +307,9 @@
       <input id="ch-folder-file" type="file" webkitdirectory hidden></label>
     <span id="ch-folder-status" class="muted"></span>
     <ul id="ch-folder-list" class="muted" hidden></ul>
+    <label id="ch-engine-box">Image engine <select id="ch-engine"><option value="zimage" selected>Z-Image</option><option value="qwen">Qwen-Image-2.1</option></select></label>
     <div id="ch-cq-qwen-box" class="wide" hidden>
-      <label>Qwen edit model (seed-image edits) <select id="ch-cq-qwen-model"></select></label>
+      <label>Qwen model (seed-image edits; with a descriptor, the Qwen-Image-2.1 stills) <select id="ch-cq-qwen-model"></select></label>
       <span id="ch-cq-steps" class="muted"></span>
       <div id="ch-cq-loras" class="se-loras"></div>
       <p id="ch-cq-qwen-note" class="muted"></p>
@@ -336,7 +337,7 @@
       <span id="ch-status" class="muted"></span>
     </div>
     <div id="ch-rq-qwen-box" class="wide" hidden>
-      <label>Qwen edit model for Regenerate <select id="ch-rq-qwen-model"></select></label>
+      <label>Qwen model for Regenerate <select id="ch-rq-qwen-model"></select></label>
       <span id="ch-rq-steps" class="muted"></span>
       <div id="ch-rq-loras" class="se-loras"></div>
       <p id="ch-rq-qwen-note" class="muted"></p>
@@ -360,8 +361,9 @@
     <label>Trigger <input id="lo-trigger" type="text" size="16" placeholder="blank = auto"></label>
     <label>Seed <input id="lo-seed" type="number" min="0"></label>
     <label class="wide">Photos <input id="lo-photos" type="file" multiple accept="image/png,image/jpeg,image/webp"></label>
+    <label id="lo-engine-box">Image engine <select id="lo-engine"><option value="zimage" selected>Z-Image</option><option value="qwen">Qwen-Image-2.1</option></select></label>
     <div id="lo-cq-qwen-box" class="wide" hidden>
-      <label>Qwen edit model (photo edits) <select id="lo-cq-qwen-model"></select></label>
+      <label>Qwen model (photo edits; without photos, the Qwen-Image-2.1 stills) <select id="lo-cq-qwen-model"></select></label>
       <span id="lo-cq-steps" class="muted"></span>
       <div id="lo-cq-loras" class="se-loras"></div>
       <p id="lo-cq-qwen-note" class="muted"></p>
@@ -385,7 +387,7 @@
       <span id="lo-status" class="muted"></span>
     </div>
     <div id="lo-rq-qwen-box" class="wide" hidden>
-      <label>Qwen edit model for Regenerate <select id="lo-rq-qwen-model"></select></label>
+      <label>Qwen model for Regenerate <select id="lo-rq-qwen-model"></select></label>
       <span id="lo-rq-steps" class="muted"></span>
       <div id="lo-rq-loras" class="se-loras"></div>
       <p id="lo-rq-qwen-note" class="muted"></p>

@@ -35,8 +35,10 @@ PASS_V2 = lib.check("V2", "render", "pass", "stub")
 DESC = ("a narrow cobbled harbour street lined with weathered stone warehouses, green wooden "
         "shutters, rusted mooring rings and faded red fishmonger signs above granite quays")
 SEL = {"qwen_model": "qwen21-q4", "loras": [{"id": "uncensored", "scale": 0.5}]}
-PHOTO_ONLY = "qwen_model and loras apply only to photo locations"
-SEED_ONLY = "qwen_model and loras apply only to seed-image characters"
+LOCATION_KEPT = ("qwen_model and loras apply only to photo locations and to text locations created with a Qwen "
+                 "engine; this location was drawn by Z-Image, and Regenerate keeps its image engine")
+CHARACTER_KEPT = ("qwen_model and loras apply only to seed-image characters and to descriptor characters created with "
+                  "a Qwen engine; this character was drawn by Z-Image, and Regenerate keeps its image engine")
 
 
 def _probe(models=None, loras=None):
@@ -268,9 +270,10 @@ def test_qet35_locations(env):
     job = _job(state, payload)
     assert job["argv"][-4:] == ["--qwen-model", "qwen21-q4", "--lora", "uncensored=0.5"]
     assert (job["fields"]["qwen_model"], job["fields"]["loras"]) == ("qwen21-q4", [{"id": "uncensored", "scale": 0.5}])
-    status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict({"ws": ws, "name": "harbour-street",
+    status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict({"ws": ws, "name": "harbour-qwen",
                                                                          "description": DESC}, **SEL))
-    assert (status, payload["errors"]) == (400, [PHOTO_ONLY])
+    assert status == 201
+    assert _job(state, payload)["argv"][-4:] == ["--qwen-model", "qwen21-q4", "--lora", "uncensored=0.5"]
     status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict(body, name="bad-one", qwen_model="flux"))
     assert (status, payload["errors"]) == (400, ["unknown qwen_model flux"])
     probes["answer"] = (_probe(loras={"uncensored": {"ok": False, "reason": "gone"}}), None)
@@ -282,7 +285,7 @@ def test_qet35_locations(env):
             {"source": "photos", "photos": [{"path": None, "sha256": "0" * 64}] * 2})
     status, _h, payload = mt.api(s, "POST", "/api/locations/harbour-street/regenerate",
                                  body=dict({"ws": ws, "new_seed": True}, **SEL))
-    assert (status, payload["errors"]) == (400, [PHOTO_ONLY])
+    assert (status, payload["errors"]) == (400, [LOCATION_KEPT])
     status, _h, payload = mt.api(s, "POST", "/api/locations/old-mill/regenerate",
                                  body=dict({"ws": ws, "new_seed": True}, **SEL))
     assert status == 201
@@ -309,7 +312,8 @@ def test_qet36_characters(env):
     status, _h, payload = mt.api(s, "POST", "/api/characters", body=dict(
         {"ws": ws, "name": "ronin", "phrase": "the ronin", "descriptor": "a lean man with a topknot",
          "class_noun": "man"}, **sel))
-    assert (status, payload["errors"]) == (400, [SEED_ONLY])
+    assert status == 201
+    assert _job(state, payload)["argv"][-5:] == ["--qwen-model", "qwen21-q4", "--lora", "uncensored=1.0", "--no-review"]
     probes["answer"] = (_probe(models={"qwen21-q4": {"ok": False, "reason": "not here"}}), None)
     status, _h, payload = mt.api(s, "POST", "/api/characters", body=dict(base, name="kyra-two", **sel))
     assert (status, payload["error"]) == (409, "Qwen-Image-2.1 q4 is unavailable: not here")
@@ -336,7 +340,7 @@ def test_qet36_characters(env):
     _record(env["characters"], "kyra", "character.json",
             {"name": "kyra", "source": {"type": "seed_image", "path": "/x/seed.png"}})
     status, _h, payload = mt.api(s, "POST", "/api/characters/ronin/regenerate", body=dict({"ws": ws}, **sel))
-    assert (status, payload["errors"]) == (400, [SEED_ONLY])
+    assert (status, payload["errors"]) == (400, [CHARACTER_KEPT])
     status, _h, payload = mt.api(s, "POST", "/api/characters/kyra/regenerate", body=dict({"ws": ws, "seed": 4}, **sel))
     assert status == 201
     assert _job(state, payload)["argv"][2:] == ["create", "kyra", "--regenerate", "--no-review", "--seed", "4",
@@ -498,3 +502,242 @@ def test_qet39_the_compose_defaults_and_fields():
             '"as-is" ? seedEdit.loras : null,') in body
     assert js.count("function composeSeedDefault(origin) {") == 1
     assert js.count("function composeSeedEditActive() {") == 1
+
+
+# --- Qwen engine for character and location creation (docs/superpowers/specs/2026-11-28-qwen-character-location-
+# engine-design.md, Section 6.4: QCLT28-QCLT31, and the plan's Review Focus 4) -----------------------------------
+
+NO_TEXT = ("%s edits a source image and cannot make a picture from text alone; text-made stills need qwen21-q4, "
+           "qwen21-q8 or qwen21-bf16")
+FAMILY_REASON = ("Qwen-Image-Edit-2511 q4 (Lightning) edits a source image and cannot make a picture from text alone; "
+                 "choose a Qwen-Image-2.1 model")
+FALLBACK = ('      if (!enabled(chosen) || ids.indexOf(chosen) < 0) {\n'
+            '        const first = listed.filter(function (m) { return enabled(m.id); })[0];\n'
+            '        if (enabled(registry.default_model) && ids.indexOf(registry.default_model) >= 0) '
+            '{ chosen = registry.default_model; }\n')
+REASON = ('      const limited = seedQwenEntry(p.state.model);\n'
+          '      if (p.family && limited && limited.family !== p.family) {\n'
+          '        return limited.label + " edits a source image and cannot make a picture from text alone; choose a '
+          'Qwen-Image-2.1 model";\n'
+          '      }\n')
+
+
+# --- QCLT28 (spec 2.9.1-2.9.4): Characters over HTTP ------------------------------------------------------------
+
+def test_qclt28_characters_over_http(env):
+    s, ws, state, probes = env["srv"], env["ws"], env["state"], env["probes"]
+    sel = {"qwen_model": "qwen21-q4", "loras": [{"id": "uncensored", "scale": 1}]}
+    base = {"ws": ws, "name": "ronin", "phrase": "the ronin", "descriptor": "a lean man with a topknot",
+            "class_noun": "man"}
+    status, _h, payload = mt.api(s, "POST", "/api/characters", body=dict(base, **sel))
+    assert status == 201 and probes["calls"] == [ws]
+    job = _job(state, payload)
+    assert (job["fields"]["qwen_model"], job["fields"]["loras"]) == ("qwen21-q4", [{"id": "uncensored", "scale": 1.0}])
+    assert job["argv"][-5:] == ["--qwen-model", "qwen21-q4", "--lora", "uncensored=1.0", "--no-review"]
+    status, _h, payload = mt.api(s, "POST", "/api/characters", body=dict(base, name="monk", qwen_model="qwen2511-q4",
+                                                                         loras=[]))
+    assert (status, payload["errors"]) == (400, [NO_TEXT % "qwen2511-q4"])
+    probes["answer"] = (_probe(models={"qwen21-q4": {"ok": False, "reason": "not here"}}), None)
+    status, _h, payload = mt.api(s, "POST", "/api/characters", body=dict(base, name="monk", **sel))
+    assert (status, payload["error"]) == (409, "Qwen-Image-2.1 q4 is unavailable: not here")
+    probes["answer"] = (_probe(), None)
+    calls = len(probes["calls"])
+    status, _h, payload = mt.api(s, "POST", "/api/characters", body=dict(base, name="monk"))
+    assert status == 201 and len(probes["calls"]) == calls
+    job = _job(state, payload)
+    assert job["argv"][2:] == ["create", "monk", "--phrase", "the ronin", "--descriptor", "a lean man with a topknot",
+                               "--class", "man", "--no-review"]
+    assert "qwen_model" not in job["fields"] and "loras" not in job["fields"]
+    _record(env["characters"], "ronin", "character.json",
+            {"name": "ronin", "source": {"type": "descriptor"}, "edit": {"qwen_model": {"id": "qwen21-q4"}}})
+    _record(env["characters"], "monk", "character.json", {"name": "monk", "source": {"type": "descriptor"}})
+    status, _h, payload = mt.api(s, "POST", "/api/characters/ronin/regenerate", body=dict({"ws": ws}, **sel))
+    assert status == 201
+    assert _job(state, payload)["argv"][2:] == ["create", "ronin", "--regenerate", "--no-review", "--qwen-model",
+                                                "qwen21-q4", "--lora", "uncensored=1.0"]
+    status, _h, payload = mt.api(s, "POST", "/api/characters/ronin/regenerate",
+                                 body={"ws": ws, "qwen_model": "qwen2511-q4", "loras": []})
+    assert (status, payload["errors"]) == (400, [NO_TEXT % "qwen2511-q4"])
+    status, _h, payload = mt.api(s, "POST", "/api/characters/monk/regenerate", body=dict({"ws": ws}, **sel))
+    assert (status, payload["errors"]) == (400, [CHARACTER_KEPT])
+
+
+# --- QCLT29 (spec 2.9.5-2.9.7): Locations over HTTP -------------------------------------------------------------
+
+def test_qclt29_locations_over_http(env):
+    s, ws, state, probes = env["srv"], env["ws"], env["state"], env["probes"]
+    base = {"ws": ws, "name": "harbour-qwen", "description": DESC}
+    status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict(base, **SEL))
+    assert status == 201 and probes["calls"] == [ws]
+    job = _job(state, payload)
+    assert job["argv"][2:] == ["create", "harbour-qwen", "--description", DESC, "--qwen-model", "qwen21-q4", "--lora",
+                               "uncensored=0.5"]
+    assert (job["fields"]["qwen_model"], job["fields"]["loras"]) == ("qwen21-q4", [{"id": "uncensored", "scale": 0.5}])
+    status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict(base, name="dock-one", qwen_model="qwen2511-q4",
+                                                                        loras=[]))
+    assert (status, payload["errors"]) == (400, [NO_TEXT % "qwen2511-q4"])
+    probes["answer"] = (_probe(models={"qwen21-q4": {"ok": False, "reason": "not here"}}), None)
+    status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict(base, name="dock-one", **SEL))
+    assert (status, payload["error"]) == (409, "Qwen-Image-2.1 q4 is unavailable: not here")
+    probes["answer"] = (_probe(), None)
+    calls = len(probes["calls"])
+    status, _h, payload = mt.api(s, "POST", "/api/locations", body=dict(base, name="dock-one"))
+    assert status == 201 and len(probes["calls"]) == calls
+    assert _job(state, payload)["argv"][2:] == ["create", "dock-one", "--description", DESC]
+    _record(env["locations"], "harbour-qwen", "location.json", {"source": "text", "photos": [], "edit": {}})
+    _record(env["locations"], "harbour-street", "location.json", {"source": "text", "photos": []})
+    status, _h, payload = mt.api(s, "POST", "/api/locations/harbour-qwen/regenerate",
+                                 body=dict({"ws": ws, "new_seed": True}, **SEL))
+    assert status == 201
+    assert _job(state, payload)["argv"][2:] == ["create", "harbour-qwen", "--regenerate", "--new-seed", "--qwen-model",
+                                                "qwen21-q4", "--lora", "uncensored=0.5"]
+    status, _h, payload = mt.api(s, "POST", "/api/locations/harbour-qwen/regenerate",
+                                 body={"ws": ws, "description": DESC, "qwen_model": "qwen2511-q4", "loras": []})
+    assert (status, payload["errors"]) == (400, [NO_TEXT % "qwen2511-q4"])
+    status, _h, payload = mt.api(s, "POST", "/api/locations/harbour-street/regenerate",
+                                 body=dict({"ws": ws, "new_seed": True}, **SEL))
+    assert (status, payload["errors"]) == (400, [LOCATION_KEPT])
+
+
+# --- QCLT30 (spec 2.10, plan R5): the page --------------------------------------------------------------------
+
+def test_qclt30_the_engine_controls_on_the_page():
+    static, html, js = _page()
+    for prefix in ("ch", "lo"):
+        for name in ("%s-engine-box", "%s-engine"):
+            assert html.count('id="%s"' % (name % prefix)) == 1, (prefix, name)
+        assert html.index('id="%s-engine-box"' % prefix) < html.index('id="%s-cq-qwen-box"' % prefix)
+        assert ('<label id="%s-engine-box">Image engine <select id="%s-engine"><option value="zimage" selected>Z-Image'
+                '</option><option value="qwen">Qwen-Image-2.1</option></select></label>' % (prefix, prefix)) in html
+    for label in ("Qwen model (seed-image edits; with a descriptor, the Qwen-Image-2.1 stills)",
+                  "Qwen model (photo edits; without photos, the Qwen-Image-2.1 stills)"):
+        assert html.count("<label>%s <select" % label) == 1, label
+    assert html.count("<label>Qwen model for Regenerate <select") == 2 and "Qwen edit model" not in html
+    for text in ('CHARACTER_PICKER.family = textQwen ? "qwen21" : null;',
+                 'CHARACTER_REGEN_PICKER.family = qwenCharacter ? "qwen21" : null;',
+                 'LOCATION_PICKER.family = textQwen ? "qwen21" : null;',
+                 'LOCATION_REGEN_PICKER.family = qwenLocation ? "qwen21" : null;',
+                 '$("#ch-engine").addEventListener("change", updateCharacterButtons);',
+                 '$("#lo-engine").addEventListener("change", updateLocationButtons);'):
+        assert js.count(text) == 1, text
+    picker = _function(js, "  function qwenPicker(prefix, asIs) {")
+    assert picker.count(FALLBACK) == 1 and picker.count(REASON) == 1
+    assert ("qwen_model: file || textQwen ? CHARACTER_PICKER.selection().model : null, loras: file || textQwen ? "
+            "CHARACTER_PICKER.selection().loras : null}") in _function(js, "  async function createCharacter(force) {")
+    assert ("qwen_model: uploads.length || textQwen ? LOCATION_PICKER.selection().model : null, loras: uploads.length "
+            "|| textQwen ? LOCATION_PICKER.selection().loras : null}") in _function(js, "  async function createLocation() {")
+    assert 'if (res.data.character.source.type === "seed_image" || res.data.character.edit) {' in _function(
+        js, "  async function openCharacter(name) {")
+    assert 'if (loc.source === "photos" || loc.edit) {' in _function(js, "  async function openLocation(name) {")
+    characters = _function(js, "  function setupCharacters() {")
+    assert 'if (S.character.character.source.type === "seed_image" || S.character.character.edit) {' in characters
+    locations = _function(js, "  function setupLocations() {")
+    assert 'if (S.location.location.source === "photos" || S.location.location.edit) {' in locations
+    assert ('      if (loc.source === "text" && loc.edit) { const pick = LOCATION_REGEN_PICKER.selection(); '
+            'regen.qwen_model = pick.model; regen.loras = pick.loras; }\n') in locations
+    assert '$("#lo-desc-save").disabled = qwenLocation && Boolean(regenReason);' in _function(
+        js, "  function updateLocationButtons() {")
+    for name, text in (("index.html", html), ("app.js", js)):
+        for pattern in (r"https?://", r"\son[a-z]+=", r"style=", r"\balert\(", r"\bconfirm\(", r"\bprompt\(",
+                        r"\beval\(", r"new Function", r"innerHTML"):
+            assert not re.search(pattern, text), (name, pattern)
+    node = shutil.which("node")
+    if node:
+        proc = subprocess.run([node, "--check", os.path.join(static, "app.js")], capture_output=True, text=True,
+                              timeout=60)
+        assert proc.returncode == 0, proc.stderr
+
+
+# --- QCLT31 (spec 2.9.8): the server never imports the dataset modules -------------------------------------------
+
+def test_qclt31_the_server_never_imports_the_dataset_modules():
+    for rel in ("movie_ui_server.py", "movie_ui_lib.py", "movie_ui_seedgen.py"):
+        with open(os.path.join(WS, rel), encoding="utf-8") as f:
+            source = f.read()
+        for name in ("qwen_edit", "character_dataset", "location_dataset", "character_lib", "location_lib"):
+            assert not re.search(r"^\s*(?:import|from)\s+%s\b" % name, source, re.M), (rel, name)
+
+
+# --- Review Focus 4: the picker's family switch keeps no Qwen-Image-Edit-2511 model (plan R5), in node ---------
+
+PICKER_FAKES = r'''
+const NODES = {};
+function makeNode(attrs) {
+  const n = {children: [], dataset: {}, value: "", checked: false, disabled: false, hidden: false, textContent: ""};
+  Object.keys(attrs || {}).forEach(function (k) {
+    if (k === "text") { n.textContent = attrs[k]; } else if (k === "data") { n.dataset = attrs[k]; } else { n[k] = attrs[k]; }
+  });
+  n.appendChild = function (c) { n.children.push(c); return c; };
+  n.addEventListener = function () {};
+  if (n.id) { NODES["#" + n.id] = n; }
+  return n;
+}
+function el(tag, attrs, kids) {
+  const n = makeNode(attrs);
+  (kids || []).forEach(function (k) { if (typeof k === "object") { n.appendChild(k); } });
+  return n;
+}
+function makeSelect(id) {
+  const s = makeNode({id: id});
+  let v = "";
+  s.options = [];
+  s.appendChild = function (o) { s.options.push(o); return o; };
+  Object.defineProperty(s, "value", {get: function () { return v; }, set: function (x) {
+    v = s.options.some(function (o) { return o.value === x; }) ? x : ""; }});
+  return s;
+}
+function clear(n) { n.children = []; if (n.options) { n.options = []; } return n; }
+function $(selector) { return NODES[selector] || null; }
+const document = {querySelectorAll: function (selector) {
+  const box = NODES[selector.split(" ")[0]];
+  return box ? box.children.filter(function (c) { return c.cls === "se-lora"; }) : [];
+}};
+let CAP = null;
+function capability(name) { return CAP; }
+function seedRegistry() { return CAP.registry; }
+function seedQwenEntry(id) { return CAP.registry.models.filter(function (m) { return m.id === id; })[0] || null; }
+function seedLoraEntry(id) { return CAP.registry.loras.filter(function (l) { return l.id === id; })[0] || null; }
+function customLoraForm(prefix) { return makeNode({id: prefix + "-custom"}); }
+["ch-cq-qwen-box", "ch-cq-steps", "ch-cq-loras", "ch-cq-qwen-note"].forEach(function (id) { makeNode({id: id}); });
+makeSelect("ch-cq-qwen-model");
+'''
+
+
+def test_qcl_review_focus_4_the_family_switch_never_keeps_an_edit_only_model():
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    _static, _html, js = _page()
+    registry = {"default_model": seedgen.DEFAULT_QWEN_MODEL,
+                "models": [{"id": m["id"], "label": m["label"], "family": m["family"], "backend": m["backend"],
+                            "steps": m["steps"], "scheduler": m["scheduler"], "multiple": m["multiple"]}
+                           for m in seedgen.QWEN_MODELS],
+                "loras": [{"id": l["id"], "label": l["label"], "family": l["family"], "default_on": l["default_on"],
+                           "default_scale": l["default_scale"], "steps": l["steps"], "scheduler": l["scheduler"],
+                           "license": l["license"], "user": False, "trigger": None} for l in seedgen.BUILTIN_QWEN_LORAS]}
+    down = {"ok": False, "reason": "not here"}
+    script = PICKER_FAKES + _function(js, "  function qwenPicker(prefix, asIs) {") + (
+        "const REGISTRY = %s;\nconst PROBES = %s;\n"
+        "CAP = {ok: true, registry: REGISTRY, models: PROBES[0]};\n"
+        'const p = qwenPicker("ch-cq", false);\n'
+        "function look() {\n"
+        '  return [p.selection().model, NODES["#ch-cq-qwen-model"].options.map(function (o) { return o.value; }), '
+        "p.reason()];\n"
+        "}\n"
+        "const out = [];\n"
+        "PROBES.forEach(function (probe) {\n"
+        "  CAP.models = PROBES[0];\n"
+        '  p.family = null;\n  p.select("qwen2511-q4", []);\n  p.update();\n  out.push(look());\n'
+        '  CAP.models = probe;\n  p.family = "qwen21";\n  p.update();\n  out.push(look());\n'
+        "});\n"
+        "console.log(JSON.stringify(out));\n"
+        % (json.dumps(registry), json.dumps([_probe(), _probe(models={"qwen21-q4": down}),
+                                             _probe(models={"qwen21-q4": down, "qwen21-q8": down,
+                                                            "qwen21-bf16": down})])))
+    proc = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    every = list(seedgen.QWEN_MODEL_IDS)
+    text_models = ["qwen21-q4", "qwen21-q8", "qwen21-bf16"]
+    assert json.loads(proc.stdout) == [
+        ["qwen2511-q4", every, ""], ["qwen21-q4", text_models, ""],
+        ["qwen2511-q4", every, ""], ["qwen21-q8", text_models, ""],
+        ["qwen2511-q4", every, ""], ["qwen2511-q4", text_models, FAMILY_REASON]]
