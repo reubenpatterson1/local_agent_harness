@@ -12,7 +12,6 @@ Seed outpaint (docs/superpowers/specs/2026-11-27-seed-outpaint-design.md): bin/l
 places the seed on that canvas: a seed within SCALE_TOLERANCE_PCT of 16:9 is scaled to
 cover it, cropping at most that sliver (the one exception to the no-crop policy), and any
 other seed is fitted inside it with bands that a Qwen edit fills.
-````
 
 The 64 px grid. ltx-2-mlx's distilled pipeline is two-stage, and it calls
 snap_output_dimensions(height, width, two_stage=True)
