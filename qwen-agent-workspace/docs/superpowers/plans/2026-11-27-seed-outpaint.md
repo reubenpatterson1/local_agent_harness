@@ -21,7 +21,7 @@
 
 Every Edit below is located by its old text, never by a line number. The line numbers given with each Edit and in the Files lists are those of the file just before that edit (at `ba3bea5` for the first edit of a file), for orientation only.
 
-**Planning replay (done while writing this plan).** Every new file and Edit below was applied by script to a scratch clone of `ba3bea5` outside the worktree (`$S/so-replay`) and run there; then this rendered plan itself was applied in document order (every Create, Edit, script, run and commit) to a fresh clone, `$S/so-v`, with the full suite at C3 and C5; the final text was applied once more to `$S/so-v2` (full suites skipped). In both passes all 60 Edits matched exactly once, the five commits held 6, 4, 1, 15 and 1 files, and the two trees were identical apart from the two pinned shas. The results are in the table; each step's Expected line repeats its own.
+**Planning replay (done while writing this plan).** Every new file and Edit below was applied by script to a scratch clone of `ba3bea5` outside the worktree (`$S/so-replay`) and run there; then this rendered plan itself was applied in document order (every Create, Edit, script, run and commit) to a fresh clone, `$S/so-v`, with the full suite at C3 and C5; the final text was applied once more to `$S/so-v2` (full suites skipped). In both passes all 60 Edits matched exactly once, the five commits held 6, 4, 1, 15 and 1 files, and the two trees were identical apart from the two pinned shas. The results are in the table; each step's Expected line repeats its own. R11 (one test, and Step 4f moved after the loop) was replayed afterwards on a copy of `8493417` (Task 4 Steps 1 and 3-6, 19 Edits matched once): `8 failed` red, `8 passed` green, the previous Step 4 merge fails only the new test, and `tests/test_movie_ui_batch.py`, `test_movie_ui_extra_refs.py`, `test_movie_ui_qwen_edit.py` and `test_movie_ui_shots_zimage.py` fail only their Step 8 pins. The R11 pin-set and C5 counts are the earlier measured counts plus that one passing test.
 
 | Stage | Result |
 |---|---|
@@ -30,9 +30,9 @@ Every Edit below is located by its old text, never by a line number. The line nu
 | Task 2 red / green | `9 failed` / `9 passed`; the Task 2 set at C2 `1 failed, 235 passed` (`test_mut26`, by design) |
 | Task 3 | `test_mut26` `1 failed, 11 deselected` before, `12 passed` after |
 | Full suite at C3 | `28 failed, 3020 passed, 2 skipped`: exactly the base list |
-| Task 4 red / green | `7 failed` / `7 passed`; the pin set `14 failed, 141 passed` before the pins (13 pins and `test_cl_t34`), `1 failed, 154 passed` after (`test_cl_t34`, by design) |
+| Task 4 red / green | `8 failed` / `8 passed`; the pin set `14 failed, 142 passed` before the pins (13 pins and `test_cl_t34`), `1 failed, 155 passed` after (`test_cl_t34`, by design) |
 | Task 5 | `test_cl_t34` `1 failed` before, `14 passed` (the whole file) after |
-| Full suite at C5 | `29 failed, 3026 passed, 2 skipped`: the base list plus `tests/test_fleet_vision.py::test_vt23_large_run_is_refused_from_its_headers_alone`, a one-off flake in a file no task touches (`13 passed` on each of three reruns); expected without the flake: `28 failed, 3027 passed, 2 skipped` |
+| Full suite at C5 | `29 failed, 3026 passed, 2 skipped` before R11: the base list plus `tests/test_fleet_vision.py::test_vt23_large_run_is_refused_from_its_headers_alone`, a one-off flake in a file no task touches (`13 passed` on each of three reruns); expected with R11's one added test and without the flake: `28 failed, 3028 passed, 2 skipped` |
 
 The 28 base failures are environmental and fail the same way at `564fe10`: 25 `tests/test_movie_ui_http.py` batch-fork tests and `tests/test_vlm_lifecycle.py::test_bt30_fork_jobs_record_their_vlm_policy` (the 20 GiB batch-fork disk reserve; 11-12 GiB were free), `tests/test_character_dataset.py::test_d2_copied_literals_match_the_spike` and `tests/test_story_engine.py::test_rst62_import_sets`.
 
@@ -95,6 +95,7 @@ Exact values from the spec (section in brackets). Every task's requirements incl
 - **R8 (the reuse check).** `conform_seed` reads `old.get("status")`, `old.get("action")` and `old.get("output_sha256")`, so a hand-edited record never raises; `make_judge` writes `outpaint-judge.png` with `_save_png_atomic`.
 - **R9 (SOT15, SOT19, SOT20 details).** SOT15's "WS patched to a temp copy without it" patches `WS` to an empty directory and calls `_resolve_seed_outpaint` directly (an earlier resolver would fail first in a partial workspace). SOT19's "same three lines": today's `phase0_seed` prints two stdout lines (the header and the OK line), which the test pins. SOT20's shots case repatches `_qwen_edit` to `test_ltx_movie_shots_seed._FakeShotsQwenEdit`, because the dry run's `_resolve_seed_edit` and `_print_shots_seed_plan` need `MODEL_IDS`, `cli_selection` and `multiple`, which `FakeQE` does not have.
 - **R10 (task numbers).** The spec's Task 2 (C2, C3) is this plan's Tasks 2 and 3; the spec's Task 3 (C4, C5) is Tasks 4 and 5.
+- **R11 (the batch merge's key order; resolved).** The first spec text cleared `seed_outpaint` only inside the loop (the `width`/`height` branch and the `seed_upload`-None branch), so a variant `{"width": 704, "height": 448, "seed_outpaint": True}` kept the flag with no seed (V1 rule 12g then refused the cell) while the reverse key order cleared it. Spec 2.8.4 now clears it once, after the loop, whenever `fork["seed_upload"]` is None (Task 4 Step 4f), and the two in-loop clears are gone: every SOT25 case gives the same fork as before. `test_sot25_batch_merge_ignores_key_order` pins both orders. This was listed under Risks until this revision.
 
 ## Review Focus
 
@@ -2520,11 +2521,11 @@ Expected: the summary line (`28 failed, 3020 passed, 2 skipped, ... in ...` duri
 
 ---
 
-### Task 4: the movie UI (commit C4; spec 2.6-2.8, 6.3, 6.4 C4; SOT23-SOT28; Review Focus 5; R3-R5, R7)
+### Task 4: the movie UI (commit C4; spec 2.6-2.8, 6.3, 6.4 C4; SOT23-SOT28; Review Focus 5; R3-R5, R7, R11)
 
 **Files:**
 - Modify `qwen-agent-workspace/movie_ui_lib.py`: `DEFAULT_FIELDS` (:957), `FIELD_FLAGS` (:984, :985-986), `build_argv` (:1054-1055), rule 7 (:1631-1632), `_rule_critic`'s tail (:1174-1175), the 12f line (:1668).
-- Modify `qwen-agent-workspace/movie_ui_batch.py` (pinned by `test_cl_t34`): `GROUPS` (:35), `FIELD_LEVELS` (:43), `COPY_FILES` (:52-54), `merge` (:201-202, :208-212, :215-218).
+- Modify `qwen-agent-workspace/movie_ui_batch.py` (pinned by `test_cl_t34`): `GROUPS` (:35), `FIELD_LEVELS` (:43), `COPY_FILES` (:52-54), `merge` (:201-202, :208-209, :219).
 - Modify `qwen-agent-workspace/static/movie-ui/index.html` (:89) and `qwen-agent-workspace/static/movie-ui/app.js` (`composeSeedEditActive` :415-420, `composeFields` :573, `updateComposeButtons` :683, `fillCompose` :970).
 - Modify the help fixture `qwen-agent-workspace/tests/fixtures/movie_ui/ltx-movie-help-current.txt` (:64; R5).
 - Create `qwen-agent-workspace/tests/test_movie_ui_outpaint.py`.
@@ -2536,7 +2537,7 @@ Expected: the summary line (`28 failed, 3020 passed, 2 skipped, ... in ...` duri
 - Consumes (existing): `lib.compose_fields`, `lib.validate_fields(fields, ws_real, state)`, `lib.build_argv(fields, ws_real, state, py=sys.executable)`, `batch.merge(last_fields, variant, story_id, fork_id, ws_real) -> (orig, fork, warnings)`, `batch.argv_of`, `batch.original_fields`; the page helpers `$` and `show`; the tests' `mt.fields`, `mt.set_home`, `mt.make_stub_workspace`, `mt.PNG`, `_clean_env` and `_function` (`test_movie_ui_qwen_edit.py`), `_node` (`test_movie_ui_shots_zimage.py`).
 - Produces:
   - `lib.DEFAULT_FIELDS["seed_outpaint"] = False` (right after `critic`); `("seed_outpaint", ("--seed-outpaint",))` right before `("critic", ...)` in `lib.FIELD_FLAGS`; `lib.OUTPAINT_SIZE = (1024, 576)`; `lib._rule_seed_outpaint(fields) -> [str]` (V1 rule 12g); rule 7 admits a seed with exactly 1024x576 when `seed_outpaint is True`.
-  - `batch.FIELD_LEVELS["seed_outpaint"] = "stills"`; `"seed_outpaint"` ends `batch.GROUPS[1]`; `batch.COPY_FILES["render"]` and `["stills"]` end with `("seed-conformed.png", "seed_conform.json")`; `merge` keeps the seed for a 1024x576 variant of an outpainted original and clears `seed_outpaint` wherever it drops the seed.
+  - `batch.FIELD_LEVELS["seed_outpaint"] = "stills"`; `"seed_outpaint"` ends `batch.GROUPS[1]`; `batch.COPY_FILES["render"]` and `["stills"]` end with `("seed-conformed.png", "seed_conform.json")`; `merge` keeps the seed for a 1024x576 variant of an outpainted original and, after the loop, clears `seed_outpaint` whenever the fork has no seed, so the fork does not depend on the variant's key order (R11).
   - Page ids `c-seed-outpaint-box` (hidden, no `data-field`) and `c-seed-outpaint`; JS `composeOutpaintActive()`; `composeFields(...).seed_outpaint: bool`.
 
 - [ ] **Step 1: Write the failing tests.** Create `qwen-agent-workspace/tests/test_movie_ui_outpaint.py` with exactly this content:
@@ -2678,6 +2679,24 @@ def test_sot25_batch(v1_env):
     assert fork == want
 
 
+def test_sot25_batch_merge_ignores_key_order():
+    """Spec 2.8.4 (plan ruling R11): rule 12g's clear runs after the loop, so a variant that sets seed_outpaint
+    gives one fork whatever the order of its keys."""
+    orig = mt.fields(WS, seed_upload=UP, mode="shots", seed_edit_model="qwen21-q4", seed_edit_loras=UNC,
+                     seed_outpaint=True)
+
+    def fork_of(settings, base=orig):
+        return batch.merge(base, {"settings": settings, "prompt": {}}, "s1", None, WS)[1]
+
+    fork = fork_of({"width": 704, "height": 448, "seed_outpaint": True})
+    assert fork == fork_of({"seed_outpaint": True, "height": 448, "width": 704})
+    assert (fork["seed_upload"], fork["seed_outpaint"], fork["width"], fork["height"]) == (None, False, 704, 448)
+    fork = fork_of({"seed_upload": None, "seed_outpaint": True})
+    assert fork == fork_of({"seed_outpaint": True, "seed_upload": None})
+    assert (fork["seed_upload"], fork["seed_outpaint"]) == (None, False)
+    assert fork_of({"seed_outpaint": True}, mt.fields(WS))["seed_outpaint"] is False
+
+
 # --- SOT26: the page --------------------------------------------------------------------------------------------
 
 def test_sot26_the_page():
@@ -2781,7 +2800,7 @@ def test_sot28_seed_folders_carry_the_flag(v1_env):
 
 Run: `cd /private/tmp/claude-502/-Users-reubenpatterson/19c452c6-34f7-42df-83ac-562127f4caf9/scratchpad/so-wt/qwen-agent-workspace && python3 -m pytest -q -p no:cacheprovider tests/test_movie_ui_outpaint.py 2>&1 | tail -1`
 
-Expected: `7 failed in ...`.
+Expected: `8 failed in ...`.
 
 - [ ] **Step 3: `movie_ui_lib.py`.** 7 Edits, in this order.
 
@@ -2989,27 +3008,21 @@ New:
             fork["seed_edit_model"] = fork["seed_edit_loras"] = None
             fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
             fork["critic"] = False                                        # rule 12f: no critic without an edit
-            fork["seed_outpaint"] = False                                 # rule 12g: no outpaint without a seed
 ````
 
 
-f. Edit `qwen-agent-workspace/movie_ui_batch.py` (at :223-226 before this edit). Old:
+f. Edit `qwen-agent-workspace/movie_ui_batch.py` (at :226 before this edit; R11: the only `seed_outpaint` clear, after the loop). Old:
 
 ````python
-        elif key == "seed_upload" and value is None:
-            fork["seed_edit_model"] = fork["seed_edit_loras"] = None      # rule 12d: no edit without a seed
-            fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
-            fork["critic"] = False                                        # rule 12f: no critic without an edit
+    if fork["mode"] == "shots" and orig["mode"] != "shots" and fork["seed_edit_model"] == "as-is":
 ````
 
 New:
 
 ````python
-        elif key == "seed_upload" and value is None:
-            fork["seed_edit_model"] = fork["seed_edit_loras"] = None      # rule 12d: no edit without a seed
-            fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
-            fork["critic"] = False                                        # rule 12f: no critic without an edit
-            fork["seed_outpaint"] = False                                 # rule 12g: no outpaint without a seed
+    if fork["seed_upload"] is None:
+        fork["seed_outpaint"] = False       # rule 12g: no outpaint without a seed (after the loop: any key order)
+    if fork["mode"] == "shots" and orig["mode"] != "shots" and fork["seed_edit_model"] == "as-is":
 ````
 
 
@@ -3120,13 +3133,13 @@ New:
 
 Run: `cd /private/tmp/claude-502/-Users-reubenpatterson/19c452c6-34f7-42df-83ac-562127f4caf9/scratchpad/so-wt/qwen-agent-workspace && python3 -m pytest -q -p no:cacheprovider tests/test_movie_ui_outpaint.py 2>&1 | tail -1`
 
-Expected: `7 passed in ...`.
+Expected: `8 passed in ...`.
 
 - [ ] **Step 8: See the table pins fail.**
 
 Run: `cd /private/tmp/claude-502/-Users-reubenpatterson/19c452c6-34f7-42df-83ac-562127f4caf9/scratchpad/so-wt/qwen-agent-workspace && python3 -m pytest -q -p no:cacheprovider tests/test_location_ui.py tests/test_movie_ui_batch.py tests/test_movie_ui_builder.py tests/test_movie_ui_critic.py tests/test_movie_ui_extra_refs.py tests/test_movie_ui_http.py::test_mu14_ws_parameter_errors_and_options tests/test_movie_ui_qwen_edit.py tests/test_movie_ui_shots_seed.py tests/test_movie_ui_shots_zimage.py tests/test_qwen_edit.py tests/test_movie_ui_seed_loras.py tests/test_movie_ui_outpaint.py 2>&1 | grep -E '^(FAILED|ERROR) |^[0-9]+ (passed|failed)' | sed 's/ - .*//'`
 
-Expected: these 14 `FAILED` lines, then `14 failed, 141 passed, ... in ...`: `tests/test_location_ui.py::test_lu10_compose_fields_flags_and_rule_12c`, `tests/test_movie_ui_batch.py::test_bt1_every_default_field_is_classified`, `tests/test_movie_ui_builder.py::test_mut3_help_flags_fixtures_real_help_and_cache`, `tests/test_movie_ui_critic.py::test_ict23_the_page`, `tests/test_movie_ui_extra_refs.py::test_xrt19_fields_flags_and_argv`, `tests/test_movie_ui_extra_refs.py::test_xrt22_batch_levels_groups_and_merge`, `tests/test_movie_ui_extra_refs.py::test_xrt23_the_compose_control`, `tests/test_movie_ui_http.py::test_mu14_ws_parameter_errors_and_options`, `tests/test_movie_ui_qwen_edit.py::test_qet33_fields_flags_argv_rule_12d_and_phases`, `tests/test_movie_ui_qwen_edit.py::test_qet37_the_batch_levels_groups_and_merge`, `tests/test_movie_ui_shots_seed.py::test_set19_a_render_fork_copies_seed_edits_json`, `tests/test_movie_ui_shots_seed.py::test_set21_no_new_field_flag`, `tests/test_movie_ui_shots_zimage.py::test_sz17_compose_fields_sends_as_is_for_zimage_shots_only` (ICT23, XRT23 and SZ17 are R3's `ReferenceError`), and `tests/test_movie_ui_seed_loras.py::test_cl_t34_batch_forks_are_unchanged` (by design until Task 5).
+Expected: these 14 `FAILED` lines, then `14 failed, 142 passed, ... in ...`: `tests/test_location_ui.py::test_lu10_compose_fields_flags_and_rule_12c`, `tests/test_movie_ui_batch.py::test_bt1_every_default_field_is_classified`, `tests/test_movie_ui_builder.py::test_mut3_help_flags_fixtures_real_help_and_cache`, `tests/test_movie_ui_critic.py::test_ict23_the_page`, `tests/test_movie_ui_extra_refs.py::test_xrt19_fields_flags_and_argv`, `tests/test_movie_ui_extra_refs.py::test_xrt22_batch_levels_groups_and_merge`, `tests/test_movie_ui_extra_refs.py::test_xrt23_the_compose_control`, `tests/test_movie_ui_http.py::test_mu14_ws_parameter_errors_and_options`, `tests/test_movie_ui_qwen_edit.py::test_qet33_fields_flags_argv_rule_12d_and_phases`, `tests/test_movie_ui_qwen_edit.py::test_qet37_the_batch_levels_groups_and_merge`, `tests/test_movie_ui_shots_seed.py::test_set19_a_render_fork_copies_seed_edits_json`, `tests/test_movie_ui_shots_seed.py::test_set21_no_new_field_flag`, `tests/test_movie_ui_shots_zimage.py::test_sz17_compose_fields_sends_as_is_for_zimage_shots_only` (ICT23, XRT23 and SZ17 are R3's `ReferenceError`), and `tests/test_movie_ui_seed_loras.py::test_cl_t34_batch_forks_are_unchanged` (by design until Task 5).
 
 - [ ] **Step 9: The table pins.** 18 Edits in nine files, in this order; each changes only a literal that fails because a table gained the new entry (spec 6.4 C4, R3, R5).
 
@@ -3377,7 +3390,7 @@ New:
 
 Run: `cd /private/tmp/claude-502/-Users-reubenpatterson/19c452c6-34f7-42df-83ac-562127f4caf9/scratchpad/so-wt/qwen-agent-workspace && python3 -m pytest -q -p no:cacheprovider tests/test_location_ui.py tests/test_movie_ui_batch.py tests/test_movie_ui_builder.py tests/test_movie_ui_critic.py tests/test_movie_ui_extra_refs.py tests/test_movie_ui_http.py::test_mu14_ws_parameter_errors_and_options tests/test_movie_ui_qwen_edit.py tests/test_movie_ui_shots_seed.py tests/test_movie_ui_shots_zimage.py tests/test_qwen_edit.py tests/test_movie_ui_seed_loras.py tests/test_movie_ui_outpaint.py 2>&1 | grep -E '^(FAILED|ERROR) |^[0-9]+ (passed|failed)' | sed 's/ - .*//'`
 
-Expected: `FAILED tests/test_movie_ui_seed_loras.py::test_cl_t34_batch_forks_are_unchanged` (by design: `movie_ui_batch.py` changed; Task 5 re-pins it) and `1 failed, 154 passed, ... in ...`.
+Expected: `FAILED tests/test_movie_ui_seed_loras.py::test_cl_t34_batch_forks_are_unchanged` (by design: `movie_ui_batch.py` changed; Task 5 re-pins it) and `1 failed, 155 passed, ... in ...`.
 
 - [ ] **Step 11: Verify Task 4: the movie-UI set, the compile and the page.** About 3 minutes.
 
@@ -3501,7 +3514,7 @@ Expected: `qwen-agent-workspace/tests/test_movie_ui_seed_loras.py` only, then on
 cd /private/tmp/claude-502/-Users-reubenpatterson/19c452c6-34f7-42df-83ac-562127f4caf9/scratchpad/so-wt/qwen-agent-workspace && python3 -m pytest -q -p no:cacheprovider tests/ 2>&1 | tee ../../so-baseline/full-c5.log | grep -E '^(FAILED|ERROR) ' | sed 's/ - .*//' | sort > ../../so-baseline/full-c5-failures.txt; tail -1 ../../so-baseline/full-c5.log; comm -13 ../../so-baseline/full-base-failures.txt ../../so-baseline/full-c5-failures.txt
 ```
 
-     Expected: the summary line (`28 failed, 3027 passed, 2 skipped, ... in ...`), then nothing from `comm`. If `comm` prints a test in a file no task touches, rerun that file three times: green each time is a flake, to be reported and not fixed; red is a stop-and-report.
+     Expected: the summary line (`28 failed, 3028 passed, 2 skipped, ... in ...`), then nothing from `comm`. If `comm` prints a test in a file no task touches, rerun that file three times: green each time is a flake, to be reported and not fixed; red is a stop-and-report.
   2. The `design-reviewer` agent reviews C1, C2+C3 and C4+C5 before the work is declared done. A review fix to `bin/ltx-movie` gets its own `test_mut26` BASELINE commit right after it, and one to `movie_ui_batch.py` its own `test_cl_t34` re-pin commit (Global Constraints).
   3. The PR merges with a merge commit. Hand live checks SOL1-SOL8 (spec Section 7) to the user; SOL1-SOL2 decide the thresholds and the paste-back mode (K8). Nobody accesses macstudio.
 
@@ -3556,7 +3569,6 @@ Non-goals (0.5) stay untouched: no masked inpainting, no other target size, no L
 
 ## Risks and failure modes (not changed by this plan; for the reviewer)
 
-- **A batch variant set through the API with `seed_outpaint: true` and a resolution other than 1024x576.** No UI control sends it (0.5), but `FIELD_LEVELS` makes `seed_outpaint` a legal variant key. Spec 2.8.4's merge then depends on key order: with `width`/`height` before `seed_outpaint` the fork keeps `seed_outpaint: true` without a seed and V1 rule 12g refuses the cell; in the other order the flag is cleared and the cell runs without the outpaint. Either way nothing renders wrong, but the two orders differ. The plan implements 2.8.4 as written; a follow-up could clear `seed_outpaint` after the loop whenever `fork["seed_upload"]` is None.
 - **The OSError path of Phase 0** (`Error: cannot write the downscaled seed copy ...`, exit 2) runs after `args.seed_image` has been redirected (spec 2.5.8 order); the movie stops there, so nothing reads the changed namespace.
 - **The thresholds are starting points** (Q3): `CENTRE_DIFF_MAX` and `BAND_CHANGE_MIN` only warn (or redo, with `--critic`); SOL1 calibrates them.
 - **Disk reserve.** At about 11-15 GiB free, 26 batch-fork tests fail at base on the 20 GiB reserve; Step 0.2's list tells them apart from regressions.

@@ -722,15 +722,24 @@ its stage file, and `edit_with_critic` cleans up and restores the VLM.
                     and (variant["settings"].get("width"), variant["settings"].get("height")) == lib.OUTPAINT_SIZE)
    ```
    - In `elif key in ("width", "height"):` (:208), first `if keep_seed: continue` with the comment
-     `# seed outpaint: 1024x576 is the outpaint's own size, so the seed stays`; at the end of that branch, after
-     `fork["critic"] = False`, add `fork["seed_outpaint"] = False                             # rule 12g: no outpaint without a seed`.
-   - In `elif key == "seed_upload" and value is None:` (:215-218), add the same `fork["seed_outpaint"] = False` line
-     at its end.
-   - Nothing else changes. `keep_seed` is computed before the loop, so the result does not depend on the order of
-     the variant's keys. With `seed_outpaint` not `True` every merge is the same as today.
+     `# seed outpaint: 1024x576 is the outpaint's own size, so the seed stays`.
+   - After the loop, right before the `if fork["mode"] == "shots" and orig["mode"] != "shots" ...` check (:219), add
+     rule 12g's clear, the only place `merge` clears `seed_outpaint`:
+
+     ```python
+         if fork["seed_upload"] is None:
+             fork["seed_outpaint"] = False       # rule 12g: no outpaint without a seed (after the loop: any key order)
+     ```
+   - Nothing else changes. `keep_seed` is computed before the loop and the 12g clear runs after it, so the result
+     does not depend on the order of the variant's keys. A clear inside the loop would: in
+     `{"width": 704, "height": 448, "seed_outpaint": True}` the `seed_outpaint` key, read after `width`/`height` had
+     dropped the seed, would set the flag back to `True` with no seed, and V1 rule 12g would refuse the cell, while
+     the reverse order runs it without the outpaint. With `seed_outpaint` not `True` every merge is the same as
+     today (the clear sets a `False` field to `False`).
    - The relaxation's effect: a 1024x576 resolution variant on an outpainted story keeps its seed, and its argv
      then equals the original's (the seed block sends no size), so the cell is refused as identical (`IDENTICAL`).
-     Any other resolution drops the seed and the outpaint, as a resolution variant does today.
+     Any other resolution drops the seed and the outpaint, as a resolution variant does today. A variant that sets
+     `seed_outpaint: true` on an original without a seed is cleared by the same rule, so it changes nothing.
    - `validate_request`'s "give a seed image or a resolution, not both" row for a variant that sets both is not
      relaxed **[spec choice]**: such a variant has no effect the seed alone does not have.
 
@@ -946,7 +955,11 @@ fixture sets `HOME`, `HF_HOME`, `Z_IMAGE_HF_HOME` under `tmp_path`, sets `QWEN_L
       `argv_of(fork) == argv_of(orig)`;
     - a 704x448 variant clears the seed and sets `seed_outpaint` False;
     - a variant with `seed_upload: None` sets `seed_outpaint` False;
-    - a variant with keys in both orders gives the same fork.
+    - a variant with keys in both orders gives the same fork;
+    - `{"width": 704, "height": 448, "seed_outpaint": True}` and `{"seed_outpaint": True, "height": 448, "width": 704}`
+      give identical forks with `seed_upload` None and `seed_outpaint` False, and so do
+      `{"seed_upload": None, "seed_outpaint": True}` and its reverse (the 12g clear runs after the loop).
+  - With an original without a seed, a `{"seed_outpaint": True}` variant leaves `seed_outpaint` False.
   - With `seed_outpaint` False, a 1024x576 variant clears the seed exactly as today.
 - **SOT26. The page.**
   - `c-seed-outpaint-box` and `c-seed-outpaint` appear exactly once in `index.html`, and
@@ -1029,8 +1042,9 @@ fixture sets `HOME`, `HF_HOME`, `Z_IMAGE_HF_HOME` under `tmp_path`, sets `QWEN_L
    `wait_for_vlm` step (2.3.6 step 11.4) must run only when the server was serving before.
 6. **Flag-off identity in the two reshaped `bin/ltx-movie` blocks** (`main`'s seed/size check and `phase0_seed`'s
    branch). A slip prints or refuses differently with the flag off; SOT19 and the existing suite pin it.
-7. **Batch `keep_seed`.** It must be computed from the variant and the original before the loop, so the result does
-   not depend on key order (SOT25).
+7. **Batch `keep_seed` and the 12g clear.** `keep_seed` must be computed from the variant and the original before the
+   loop, and `seed_outpaint` cleared after it whenever the fork has no seed, so the result does not depend on key
+   order (SOT25).
 8. **Rounding.** The 1024 canvas placement and the 2048 paste rectangle can differ by 1 px from 2x; the feather must
    cover it, and SOT5 must compare inside the inset only.
 
