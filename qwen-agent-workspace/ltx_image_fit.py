@@ -7,6 +7,13 @@ and the seed is then scaled to FIT inside that size with one uniform factor and
 centred on a black canvas (fit_letterbox). The only padding is the residual gap the
 64 px grid cannot close; up to PAD_TOLERANCE_PX of it counts as "no bar".
 
+Seed outpaint (docs/superpowers/specs/2026-11-27-seed-outpaint-design.md): bin/ltx-movie
+--seed-outpaint bypasses derive_video_dims and fixes the video at 1024x576. conform_plan
+places the seed on that canvas: a seed within SCALE_TOLERANCE_PCT of 16:9 is scaled to
+cover it, cropping at most that sliver (the one exception to the no-crop policy), and any
+other seed is fitted inside it with bands that a Qwen edit fills.
+````
+
 The 64 px grid. ltx-2-mlx's distilled pipeline is two-stage, and it calls
 snap_output_dimensions(height, width, two_stage=True)
 (ltx-core-mlx/src/ltx_core_mlx/components/patchifiers.py:127-177), which silently
@@ -37,6 +44,7 @@ MAX_CELLS = 15          # 960 px maximum edge; with MIN_CELLS this bounds aspect
 MAX_AREA_CELLS = 77     # 704*448 / 64**2 -- the only MLX-measured area (acceptance run A1)
 MIN_AREA_CELLS = 40     # 163,840 px = 0.52x of 704x448; resolution floor
 PAD_TOLERANCE_PX = 8    # total residual pad (width deficit + height deficit) treated as "no bar"
+SCALE_TOLERANCE_PCT = 3       # seed outpaint: a fit gap of at most 3% of an edge is cropped, not outpainted
 DEFAULT_VIDEO_WIDTH = 704
 DEFAULT_VIDEO_HEIGHT = 448
 
@@ -105,6 +113,46 @@ def derive_video_dims(src_w, src_h, max_area_cells=None, max_edge_cells=None):
     else:
         best = min(candidates, key=lambda c: (c[4], -(c[0] * c[1]), -c[0]))
     return best[2], best[3], best[4]
+
+
+def conform_plan(src_w, src_h, width, height):
+    """The seed outpaint placement of a src_w x src_h seed on a width x height canvas (seed outpaint spec 2.1).
+    Pure. Raises derive_video_dims's ValueError for a seed outside 1:3 .. 3:1. Returns
+    {"action", "scaled", "crop", "offset", "bands", "extension_share"}:
+      "none":     exactly the canvas aspect; scaled to [width, height], crop [0, 0, width, height].
+      "scale":    each fit gap at most SCALE_TOLERANCE_PCT of its edge; scaled to cover the canvas, crop the
+                  centred width x height box of the scaled image.
+      "outpaint": scaled to fit ([fit_w, fit_h]) and placed at offset [x, y]; bands lists every non-empty band
+                  as {"side": "top" | "bottom" | "left" | "right", "box": [x0, y0, x1, y1]}; the bands and the
+                  placed seed tile the canvas exactly."""
+    if src_w * MIN_CELLS > src_h * MAX_CELLS or src_w * MAX_CELLS < src_h * MIN_CELLS:
+        raise ValueError(
+            "seed image is %dx%d (aspect ratio %.3f:1), outside the supported range 1:3 to "
+            "3:1; supply a seed image whose width/height ratio is between 0.333 and 3.0"
+            % (src_w, src_h, src_w / src_h))
+    if src_w * height == src_h * width:
+        return {"action": "none", "scaled": [width, height], "crop": [0, 0, width, height], "offset": None,
+                "bands": [], "extension_share": 0.0}
+    fit_w, fit_h, _pad = fit_pad_px(src_w, src_h, width, height)
+    dw, dh = width - fit_w, height - fit_h
+    if 100 * dw <= SCALE_TOLERANCE_PCT * width and 100 * dh <= SCALE_TOLERANCE_PCT * height:
+        s = max(width / src_w, height / src_h)
+        sw, sh = max(width, round(src_w * s)), max(height, round(src_h * s))
+        left, top = (sw - width) // 2, (sh - height) // 2
+        return {"action": "scale", "scaled": [sw, sh], "crop": [left, top, left + width, top + height],
+                "offset": None, "bands": [], "extension_share": 0.0}
+    x, y = dw // 2, dh // 2
+    bands = []
+    if y > 0:
+        bands.append({"side": "top", "box": [0, 0, width, y]})
+    if y + fit_h < height:
+        bands.append({"side": "bottom", "box": [0, y + fit_h, width, height]})
+    if x > 0:
+        bands.append({"side": "left", "box": [0, y, x, y + fit_h]})
+    if x + fit_w < width:
+        bands.append({"side": "right", "box": [x + fit_w, y, width, y + fit_h]})
+    return {"action": "outpaint", "scaled": [fit_w, fit_h], "crop": None, "offset": [x, y], "bands": bands,
+            "extension_share": round(1.0 - (fit_w * fit_h) / float(width * height), 4)}
 
 
 def fit_letterbox(img, width, height):
