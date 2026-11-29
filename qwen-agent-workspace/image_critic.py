@@ -178,13 +178,14 @@ def parse_verdict(reply):
     return {"score": score, "defects": cleaned, "reason": reason}
 
 
-def judge_image(path, seed_path=None, trace=None):
+def judge_image(path, seed_path=None, trace=None, prompt=None):
     """The verdict of the picture at path (with seed_path, the edit's source, sent first): one VLM call, then one
     retry that quotes the rejected reply. JudgeError when this image cannot be judged; VLMUnavailable (a
     JudgeError) when the VLM itself failed. With trace (a list), every raw reply is appended to it as received,
-    before it is parsed, so trace also holds the replies of a call that raises JudgeError."""
+    before it is parsed, so trace also holds the replies of a call that raises JudgeError. prompt, when given,
+    replaces the prompt text (seed outpaint spec 2.4)."""
     cd = _cd()
-    parts = [{"type": "text", "text": JUDGE_SEED_PROMPT if seed_path else JUDGE_PROMPT}]
+    parts = [{"type": "text", "text": prompt if prompt is not None else (JUDGE_SEED_PROMPT if seed_path else JUDGE_PROMPT)}]
     for p in ([seed_path] if seed_path else []) + [path]:
         try:
             url = cd.image_data_url(p, JUDGE_MAX_SIDE)
@@ -352,13 +353,15 @@ def _restore_handlers(saved):
 
 
 def edit_with_critic(qe, model_id, loras, jobs, width, height, skill, work_dir, rounds=DEFAULT_ROUNDS, total=None,
-                     on_result=None, on_verdict=None, on_best=None, noun="job", tag="seed-edit", say=None):
+                     on_result=None, on_verdict=None, on_best=None, noun="job", tag="seed-edit", say=None, judge=None):
     """(results, failure) of round 0, exactly as qe.run_jobs returns them; between Qwen batches the VLM judges every
     ok output, the jobs scored below PASS_SCORE are re-edited with critic_seed seeds (at most rounds redo batches)
     and each job's output_path ends as its best-scored attempt (spec 2.4). on_result goes to the round-0 run_jobs
     only; on_verdict(n, block) is called whenever job n's critic block changes; on_best(n, output_path) after a
     better redo attempt replaced output_path. qe is the caller's qwen_edit module; jobs are not changed. The run is
-    appended to the critic log, CRITIC_DIR/CRITIC_LOG under work_dir (module docstring)."""
+    appended to the critic log, CRITIC_DIR/CRITIC_LOG under work_dir (module docstring). judge(path, job), when
+    given, replaces judge_image and returns the same verdict dict or raises the same errors (seed outpaint spec 2.4);
+    the log then holds no raw replies for it."""
     import time
     say = _say if say is None else say
     total = len(jobs) if total is None else total
@@ -497,7 +500,8 @@ def edit_with_critic(qe, model_id, loras, jobs, width, height, skill, work_dir, 
             path = by_n[n]["output_path"] if r == 0 else image(n, r)
             replies, t0 = [], time.monotonic()
             try:
-                v = judge_image(path, by_n[n]["source"] if JUDGE_WITH_SEED else None, trace=replies)
+                v = (judge_image(path, by_n[n]["source"] if JUDGE_WITH_SEED else None, trace=replies) if judge is None
+                     else judge(path, by_n[n]))
             except VLMUnavailable as e:
                 log_judge(n, r, path, t0, replies, None, str(e))
                 clog.write("vlm", action="unavailable", detail=str(e))

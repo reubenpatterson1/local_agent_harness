@@ -32,7 +32,8 @@ LEVELS = ("render", "stills", "replan")            # rank order
 LEVEL_LABELS = {"render": "Render", "stills": "New stills", "replan": "Re-plan"}
 FIXED_KEYS = ("ws", "action", "story_id", "overwrite_movie", "redo")
 GROUPS = (("panels", "length"),
-          ("width", "height", "seed_upload", "seed_edit_model", "seed_edit_loras", "extra_refs", "critic"))
+          ("width", "height", "seed_upload", "seed_edit_model", "seed_edit_loras", "extra_refs", "critic",
+           "seed_outpaint"))
 FORK_SUFFIX_RE = re.compile(r"-b([0-9]+)-v[0-9]+$")
 
 # Spec 2.1 (BF4, BK1): the level of every editable DEFAULT_FIELDS key.
@@ -41,6 +42,7 @@ FIELD_LEVELS = {
     "frames": "render", "fps": "render", "no_low_ram": "render", "panel_timeout": "render",
     "width": "stills", "height": "stills", "stills_loras": "stills", "location_strength": "stills",
     "seed_edit_model": "stills", "seed_edit_loras": "stills", "extra_refs": "stills", "critic": "stills",
+    "seed_outpaint": "stills",
     "narrative": "replan", "goal": "replan", "panels": "replan", "length": "replan",
     "seed_upload": "replan", "mode": "replan", "characters": "replan", "locations": "replan",
     "narration": "replan", "story_model": "replan", "story_legacy": "replan", "judge": "replan",
@@ -50,8 +52,9 @@ FIELD_LEVELS = {
 # Spec 2.6 (BF16): the allowlist of the files a fork copies, by level.
 COPY_FILES = {
     "render": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt", "catalog_loras.json",
-               "manifest.json", "seed_edits.json"),
-    "stills": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt"),
+               "manifest.json", "seed_edits.json", "seed-conformed.png", "seed_conform.json"),
+    "stills": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt", "seed-conformed.png",
+               "seed_conform.json"),
     "replan": (),
 }
 STILL_RE = re.compile(r"^panel_\d{2}\.png$")
@@ -199,6 +202,8 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
     orig = original_fields(last_fields, story_id, ws_real)
     fork = json.loads(json.dumps(orig))
     fork["story_id"] = fork_id or story_id
+    keep_seed = (variant["settings"].get("seed_outpaint", orig.get("seed_outpaint")) is True     # seed outpaint 2.8
+                 and (variant["settings"].get("width"), variant["settings"].get("height")) == lib.OUTPAINT_SIZE)
     for key, value in variant["settings"].items():
         fork[key] = json.loads(json.dumps(value))
         if key == "panels":
@@ -206,6 +211,8 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
         elif key == "length":
             fork["panels"] = None
         elif key in ("width", "height"):
+            if keep_seed:
+                continue          # seed outpaint: 1024x576 is the outpaint's own size, so the seed stays
             fork["seed_upload"] = None
             fork["seed_edit_model"] = fork["seed_edit_loras"] = None
             fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
@@ -216,6 +223,8 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
             fork["seed_edit_model"] = fork["seed_edit_loras"] = None      # rule 12d: no edit without a seed
             fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
             fork["critic"] = False                                        # rule 12f: no critic without an edit
+    if fork["seed_upload"] is None:
+        fork["seed_outpaint"] = False       # rule 12g: no outpaint without a seed (after the loop: any key order)
     if fork["mode"] == "shots" and orig["mode"] != "shots" and fork["seed_edit_model"] == "as-is":
         fork["seed_edit_model"] = None      # Z-Image is chosen in Compose only, never by a fork
         fork["extra_refs"] = []             # rule 12e: no extras without an edit

@@ -419,6 +419,13 @@
       && (($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked);
   }
 
+  function composeOutpaintActive() {
+    const supported = (S.options && S.options.supported) || {};
+    const mode = $("#c-mode").value;
+    return supported.seed_outpaint !== false && (mode === "chained" || mode === "shots")
+      && (($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked);
+  }
+
   // Qwen edit models spec QE67: a Seeds-tab "Use" seed defaults to as-is, an upload or a seed folder to the
   // registry default (qwen21-q4 + its default LoRAs). The origin is kept in S.seedOrigin.
   function composeSeedDefault(origin) {
@@ -571,6 +578,7 @@
       overwrite_movie: $("#c-overwrite").checked, redo: []
     };
     out.critic = Boolean(seedEdit) && out.mode === "shots" && out.seed_edit_model !== "as-is" && S.composeEngine !== "zimage" && supported.critic !== false && $("#c-critic").checked;
+    out.seed_outpaint = composeOutpaintActive() && $("#c-seed-outpaint").checked;
     // Shots Z-Image engine spec ZE13: a seeded shots movie's Z-Image engine is sent as the seed as-is.
     if (seedEdit && out.mode === "shots" && S.composeEngine === "zimage") {
       out.seed_edit_model = "as-is";
@@ -681,6 +689,7 @@
     const seedEditReason = seedEditOn && !zimageSeed ? COMPOSE_PICKER.reason() : "";
     $("#c-sq-reason").textContent = seedEditReason;
     show($("#c-critic-box"), shotsSeed && !zimageSeed && !(S.options && S.options.supported && S.options.supported.critic === false));
+    show($("#c-seed-outpaint-box"), composeOutpaintActive());
     if (seedEditReason) {
       $("#c-run-all").disabled = true;
       const runReason = $("#c-run-all-reason");
@@ -968,6 +977,7 @@
     S.extraKey = "";
     $("#c-mode").value = f.mode || "chained";
     $("#c-critic").checked = f.critic === true;
+    $("#c-seed-outpaint").checked = f.seed_outpaint === true;
     fillModelSelect(f.model || "");
     $("#c-gemma").value = f.gemma || "";
     $("#c-story-model").value = f.story_model || "";

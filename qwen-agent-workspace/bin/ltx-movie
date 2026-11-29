@@ -123,6 +123,12 @@ Qwen --seed-edit-model ID judges every panel's seed edit with the local VLM betw
 failures with new seeds (--critic-rounds, default 2); the best attempt is the still, and seed_edits.json records
 each panel's verdict. It loads image_critic.py by path, only with --critic.
 
+Seed outpaint (docs/superpowers/specs/2026-11-27-seed-outpaint-design.md): --seed-outpaint with --seed-image fixes
+the video at 1024x576. Phase 0 conforms the seed to 16:9: it scales a seed within 3% of 16:9 and otherwise extends
+the scene around it with one Qwen edit, pastes the original back over the centre at the 2048x1152 still size,
+records seed_conform.json and writes seed-conformed.png, which replaces the seed for every later phase. It loads
+seed_conform.py by path, only with --seed-outpaint.
+
 Extra references (docs/superpowers/specs/2026-11-13-extra-reference-images-design.md): --extra-ref PATH[:CAPTION]
 (repeatable, at most 9) adds the user's pictures (a location, a prop, a style) to every Qwen edit of the run, after
 the edit's own pictures (the seed, the context picture or the two cast stills), each named in the edit prompt by its
@@ -164,6 +170,16 @@ import pipeline_log  # noqa: E402
 # time is spent on it.
 SEED_DOWNSCALE_MAX_EDGE = 1024
 SEED_MIN_EDGE = 64
+# Seed outpaint (docs/superpowers/specs/2026-11-27-seed-outpaint-design.md): the fixed video size and the default
+# Qwen model of --seed-outpaint.
+SEED_OUTPAINT_SIZE = (1024, 576)
+SEED_OUTPAINT_CELLS = 144
+SEED_OUTPAINT_MODEL = "qwen21-q4"
+SEED_OUTPAINT_MEMORY_WARNING = ("Warning: --seed-outpaint renders every clip at 1024x576 (144 cells of 64 px), a "
+                                "size measured only on a 128 GB host (about 6 min per panel); this host has %s "
+                                "memory and may run out of it. Proceeding: the flag asked for 1024x576.")
+SEED_OUTPAINT_CAP_WARNING = ("Warning: LTX_MAX_AREA_CELLS=%s asks for at most %d cells, but --seed-outpaint fixes "
+                             "1024x576 (144 cells) and ignores it.")
 # Phase 1c, the seed edit (docs/superpowers/specs/2026-11-03-qwen-edit-models-design.md, QE45).
 SEED_EDIT_SKILL = "ltx_movie_seed_edit"
 SEED_EDIT_SCHEMA = "ltx-movie.seed-edit.v1"
@@ -460,6 +476,15 @@ def build_parser():
                               "passes. See docs/superpowers/specs/2026-11-27-image-critic-design.md.")
     parser.add_argument("--critic-rounds", dest="critic_rounds", type=int, default=None, metavar="N",
                          help="with --critic: at most N redo rounds (0 to 4, default 2; 0 judges without redoing)")
+    parser.add_argument("--seed-outpaint", dest="seed_outpaint", action="store_true",
+                         help="with --seed-image: render every clip at a fixed 1024x576 (16:9) whatever the seed's "
+                              "shape. Phase 0 scales a seed within 3%% of 16:9 (cropping at most that sliver) and "
+                              "otherwise extends the scene around it with one Qwen edit (--seed-edit-model's model "
+                              "when it names one, else qwen21-q4), so nothing is cropped and there are no bars; "
+                              "the original is pasted back over the centre and seed-conformed.png replaces the "
+                              "seed for every later phase. A Qwen edit that cannot run stops the movie. Allows "
+                              "--video-width 1024 --video-height 576. See "
+                              "docs/superpowers/specs/2026-11-27-seed-outpaint-design.md.")
     parser.add_argument("--panels", type=int, default=15,
                          help="number of chained clips; panel 1 also gets the movie's "
                               "one still image; mutually exclusive with --length. With the "
@@ -1021,6 +1046,19 @@ def _image_critic():
     return importlib.machinery.SourceFileLoader("image_critic", os.path.join(WS, "image_critic.py")).load_module()
 
 
+def _seed_conform():
+    """seed_conform.py (seed outpaint spec 2.5), loaded by path and only with --seed-outpaint, so a run without
+    it and the deploy package never read it."""
+    return importlib.machinery.SourceFileLoader("seed_conform", os.path.join(WS, "seed_conform.py")).load_module()
+
+
+def _seed_conform_paths(story_dir):
+    """Phase 0's seed outpaint files in the story directory (seed outpaint spec 2.5)."""
+    return {"conformed": os.path.join(story_dir, "seed-conformed.png"),
+            "record": os.path.join(story_dir, "seed_conform.json"),
+            "work": os.path.join(story_dir, "seed_conform_work")}
+
+
 def _ltx2_skill():
     """ltx2_mlx_video_skill.py, loaded by path, for the host-aware autotune helper."""
     return importlib.machinery.SourceFileLoader(
@@ -1362,6 +1400,21 @@ def _resolve_critic(args):
     path = os.path.join(WS, "image_critic.py")
     if not os.path.isfile(path):
         print("Error: --critic needs %s, which this workspace does not have" % path, file=sys.stderr)
+        return 2
+    return 0
+
+
+def _resolve_seed_outpaint(args):
+    """--seed-outpaint (seed outpaint spec 2.5): returns 0, or 2 after one Error: line. Reads no weights: Phase 0
+    checks the Qwen model, and only when the seed needs an outpaint."""
+    if not getattr(args, "seed_outpaint", False):
+        return 0
+    if not getattr(args, "seed_image", None):
+        print("Error: --seed-outpaint needs --seed-image", file=sys.stderr)
+        return 2
+    path = os.path.join(WS, "seed_conform.py")
+    if not os.path.isfile(path):
+        print("Error: --seed-outpaint needs %s, which this workspace does not have" % path, file=sys.stderr)
         return 2
     return 0
 
@@ -1848,9 +1901,10 @@ def _seed_cell_budget():
     return w * h, max(_image_fit().MAX_CELLS, w, h)
 
 
-def _seed_geometry(seed_path):
+def _seed_geometry(seed_path, outpaint=False):
     """Validate seed_path and derive the video geometry from it, within the autotune
-    tier's area when that is on (_seed_cell_budget). Writes nothing.
+    tier's area when that is on (_seed_cell_budget). Writes nothing. With outpaint, the
+    area cap is SEED_OUTPAINT_CELLS and $LTX_MAX_AREA_CELLS is not read.
 
     Returns (violations, geometry, img): ([], (W, H, pad_px), the EXIF-oriented RGB
     image) on success, or ([one violation], None, None) at the first problem."""
@@ -1868,7 +1922,10 @@ def _seed_geometry(seed_path):
         return (["--seed-image is degenerate: %dx%d (each edge must be at least %d px)"
                  % (img.size[0], img.size[1], SEED_MIN_EDGE)], None, None)
     try:
-        geometry = fit.derive_video_dims(*img.size, *(_seed_cell_budget() or ()))
+        if outpaint:
+            geometry = fit.derive_video_dims(img.width, img.height, SEED_OUTPAINT_CELLS, fit.MAX_CELLS)
+        else:
+            geometry = fit.derive_video_dims(*img.size, *(_seed_cell_budget() or ()))
     except ValueError as e:
         return [str(e)], None, None
     return [], geometry, img
@@ -1904,6 +1961,59 @@ def _seed_geometry_line(seed_path, src_size, geometry, llm_path):
                (width * height) / (704.0 * 448), llm_path))
 
 
+def _seed_outpaint_selection(args):
+    """(model ID, LoRAs) of the seed outpaint edit (seed outpaint spec 2.5): --seed-edit-model's Qwen model when it
+    names one, else SEED_OUTPAINT_MODEL; never --seed-edit-lora's LoRAs."""
+    if getattr(args, "seed_edit", None):
+        return args.seed_edit["qwen_model"], []
+    return SEED_OUTPAINT_MODEL, []
+
+
+def _seed_outpaint_warnings():
+    """The warning lines of a fixed 1024x576 render on this host (seed outpaint spec 5.5): memory unknown or below
+    the autotune big tier, and an LTX_MAX_AREA_CELLS cap below 144. Never stops the run."""
+    lines = []
+    skill = _ltx2_skill()
+    mem = skill.detect_unified_memory_gib()
+    if mem is None or mem < skill.AUTOTUNE_BIG_GIB:
+        lines.append(SEED_OUTPAINT_MEMORY_WARNING % ("an unknown amount of" if mem is None else "%.0f GiB of" % mem))
+    cap = os.environ.get("LTX_MAX_AREA_CELLS")
+    if cap is not None:
+        try:
+            if int(cap) < SEED_OUTPAINT_CELLS:
+                lines.append(SEED_OUTPAINT_CAP_WARNING % (cap, int(cap)))
+        except ValueError:
+            pass
+    return lines
+
+
+def _seed_outpaint_plan_line(seed_path, src_size, plan):
+    """The seed outpaint's plan line, printed by Phase 0 and --dry-run (seed outpaint spec 2.5)."""
+    if plan["action"] == "none":
+        tail = "exactly 16:9; scaled to 1024x576, nothing added or cropped"
+    elif plan["action"] == "scale":
+        sw, sh = plan["scaled"]
+        tail = "within 3%% of 16:9; scaled to cover 1024x576, cropping %d px" % ((sw - 1024) + (sh - 576))
+    else:
+        sides = set(band["side"] for band in plan["bands"])
+        if sides <= {"top", "bottom"}:
+            where = "above and below"
+        elif sides <= {"left", "right"}:
+            where = "left and right"
+        else:
+            where = "on every side"
+        tail = "a Qwen edit extends the scene %s, %.0f%% of the 1024x576 frame" % (where,
+                                                                                100 * plan["extension_share"])
+    return "seed outpaint: %s (%dx%d after EXIF orientation): %s" % (seed_path, src_size[0], src_size[1], tail)
+
+
+def _seed_outpaint_line(original, src_size, conformed, llm_path):
+    """Phase 0's OK line with --seed-outpaint (seed outpaint spec 2.5)."""
+    return ("seed image OK: %s (%dx%d after EXIF orientation) -> %s (2048x1152) -> video geometry 1024x576 (fixed by "
+            "--seed-outpaint, residual pad 0 px, 1.87x of the measured 704x448 area); story-model copy %s"
+            % (original, src_size[0], src_size[1], conformed, llm_path))
+
+
 def phase0_seed(args):
     """Pre-flight --seed-image, derive the video geometry from it, and write the scaled
     copy that Phase 1 attaches.
@@ -1913,6 +2023,8 @@ def phase0_seed(args):
     works from the ORIGINAL file, never from this copy."""
     paths = _story_paths(args.story_id)
     print("=== Phase 0: seed image ===")
+    if getattr(args, "seed_outpaint", False):
+        return _phase0_seed_outpaint(args, paths)   # seed outpaint spec 2.5
     violations, geometry = _prepare_seed_image(args.seed_image, paths["seed_downscaled"])
     if violations:
         for v in violations:
@@ -1922,6 +2034,51 @@ def phase0_seed(args):
     args.seed_downscaled_path = paths["seed_downscaled"]
     src_size = _image_fit().load_oriented_rgb(args.seed_image).size
     print(_seed_geometry_line(args.seed_image, src_size, geometry, paths["seed_downscaled"]))
+    return 0
+
+
+def _phase0_seed_outpaint(args, paths):
+    """Phase 0 with --seed-outpaint (seed outpaint spec 2.5): validate the seed, conform it to the fixed 1024x576
+    movie (scaled, or extended by one Qwen edit with the original pasted back), point args.seed_image at
+    seed-conformed.png and write the story model's copy of it. Returns 0; 1 when the conform failed (args
+    unchanged); 2 for a bad seed or an unwritable copy."""
+    violations, _geometry, img = _seed_geometry(args.seed_image, outpaint=True)
+    if violations:
+        for v in violations:
+            print("Error: %s" % v, file=sys.stderr)
+        return 2
+    for line in _seed_outpaint_warnings():
+        print(line, file=sys.stderr)
+    fit = _image_fit()
+    plan = fit.conform_plan(img.width, img.height, *SEED_OUTPAINT_SIZE)
+    files = _seed_conform_paths(paths["story_dir"])
+    print(_seed_outpaint_plan_line(args.seed_image, img.size, plan))
+    model_id, loras = _seed_outpaint_selection(args)
+    qe = critic = rounds = None
+    if plan["action"] == "outpaint":
+        qe = _qwen_edit()
+        if getattr(args, "critic", False):
+            critic = _image_critic()
+            rounds = critic.DEFAULT_ROUNDS if args.critic_rounds is None else args.critic_rounds
+    error, _record = _seed_conform().conform_seed(args.seed_image, files, plan, args.image_seed, qe=qe,
+                                                  model_id=model_id, loras=loras, critic=critic, rounds=rounds)
+    if error is not None:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+    args.video_width, args.video_height = SEED_OUTPAINT_SIZE
+    args.seed_pad_px = 0
+    args.seed_image_original = args.seed_image
+    args.seed_image = files["conformed"]
+    k = SEED_DOWNSCALE_MAX_EDGE / float(max(SEED_OUTPAINT_SIZE))
+    llm = fit.fit_letterbox(fit.load_oriented_rgb(files["conformed"]), round(1024 * k), round(576 * k))
+    try:
+        llm.save(paths["seed_downscaled"], format="PNG")
+    except OSError as e:
+        print("Error: cannot write the downscaled seed copy to %s: %s" % (paths["seed_downscaled"], e),
+              file=sys.stderr)
+        return 2
+    args.seed_downscaled_path = paths["seed_downscaled"]
+    print(_seed_outpaint_line(args.seed_image_original, img.size, files["conformed"], paths["seed_downscaled"]))
     return 0
 
 
@@ -4139,6 +4296,9 @@ def _print_shots_seed_plan(args):
           % (qe.generator_text(model_id, loras), size, args.image_seed, SHOTS_SEED_EDIT_SKILL,
              os.path.join(paths["images_dir"], "panel_NN.png"), still,
              _shots_seed_paths(paths["story_dir"])["record"]))
+    if getattr(args, "seed_outpaint", False):
+        print("Panels: decided at Phase 2, after the Phase 0 seed outpaint")
+        return
     if args.force_story or not known or not os.path.exists(paths["story_md"]):
         print("Panels: decided at Phase 2, from story.md after Phase 1")
         return
@@ -4178,6 +4338,9 @@ def _print_seed_context_plan(args):
               "frame of clip k is panel k+1's context picture. A clip still failing after the retry stops the run. Phases 3 and 4 then build "
               "the final manifest and reuse every clip."
               % (os.path.join(work, "manifest_upto.json"), os.path.join(work, "render-NN.log")))
+    if getattr(args, "seed_outpaint", False):
+        print("Panels: decided at Phase 2, after the Phase 0 seed outpaint")
+        return
     if args.force_story or not known or not os.path.exists(paths["story_md"]):
         print("Panels: decided at Phase 2, from story.md after Phase 1")
         return
@@ -4248,13 +4411,41 @@ def _print_extra_refs_plan(args):
                                        '"%s"' % extra["caption"] if extra["caption"] else "no caption"))
 
 
+def _print_seed_outpaint_plan(args, paths, plan):
+    """Phase 0's dry-run lines with --seed-outpaint (seed outpaint spec 2.5): the warnings, then one paragraph. Loads
+    neither seed_conform.py nor qwen_edit.py, and writes nothing."""
+    for line in _seed_outpaint_warnings():
+        print(line)
+    files = _seed_conform_paths(paths["story_dir"])
+    if plan is None:
+        action_text = "decided at Phase 0"
+    elif plan["action"] == "outpaint":
+        model_id, _loras = _seed_outpaint_selection(args)
+        action_text = ("one Qwen edit with %s at 1024x576, seed %d, screened with content safety (skill %s), then "
+                       "the original pasted back over the centre; a blocked or failed outpaint stops the run and a "
+                       "rerun reuses the recorded one" % (model_id, args.image_seed, "ltx_movie_seed_outpaint"))
+        if getattr(args, "critic", False):
+            action_text += "; the image critic judges it (at most %d redo rounds)" % (
+                2 if args.critic_rounds is None else args.critic_rounds)
+    else:
+        action_text = "no Qwen edit: the seed only needs scaling"
+    print("Would validate %s (readable image, every edge >= %dpx, aspect 1:3 to 3:1), conform it to 16:9 for a "
+          "fixed 1024x576 movie (%s), write %s (2048x1152) and %s, and write a story-model copy of the conformed "
+          "seed (1024x576) to %s. Every later phase uses %s as the seed. Nothing is cropped beyond a sliver of at "
+          "most 3%% and there are no bars."
+          % (args.seed_image, SEED_MIN_EDGE, action_text, files["conformed"], files["record"],
+             paths["seed_downscaled"], files["conformed"]))
+
+
 def _print_dry_run_plan(args):
     paths = _story_paths(args.story_id)
     geometry_line = None
+    outpaint_plan = None
     if getattr(args, "seed_image", None):
         # Resolve Phase 0's geometry before printing anything, so a bad seed fails the
         # dry run exactly as it would fail Phase 0 (exit 2). Nothing is written.
-        violations, geometry, img = _seed_geometry(args.seed_image)
+        violations, geometry, img = _seed_geometry(
+            args.seed_image, outpaint=bool(getattr(args, "seed_outpaint", False)))
         if violations and violations[0].startswith("--seed-image needs Pillow"):
             args.video_width, args.video_height = "<W>", "<H>"
             geometry_line = ("video geometry: derived from the seed at Phase 0 "
@@ -4267,6 +4458,13 @@ def _print_dry_run_plan(args):
             args.video_width, args.video_height = geometry[0], geometry[1]
             geometry_line = _seed_geometry_line(args.seed_image, img.size, geometry,
                                                 paths["seed_downscaled"])
+    if getattr(args, "seed_image", None) and getattr(args, "seed_outpaint", False):   # seed outpaint spec 2.5
+        args.video_width, args.video_height = SEED_OUTPAINT_SIZE
+        if img is not None:
+            outpaint_plan = _image_fit().conform_plan(img.width, img.height, *SEED_OUTPAINT_SIZE)
+            geometry_line = _seed_outpaint_plan_line(args.seed_image, img.size, outpaint_plan)
+        else:
+            geometry_line = "seed outpaint: decided at Phase 0 (Pillow not importable in this interpreter)"
     max_tokens = _phase1_max_tokens(args.panels)
     timeout = _phase1_timeout(args.panels)
     prompt = build_story_prompt(args.narrative, args.story_id, args.panels, args.no_stills,
@@ -4299,7 +4497,11 @@ def _print_dry_run_plan(args):
             print(line)
         print()
 
-    if getattr(args, "seed_image", None):
+    if getattr(args, "seed_image", None) and getattr(args, "seed_outpaint", False):   # seed outpaint spec 2.5
+        print("--- Phase 0: seed image ---")
+        _print_seed_outpaint_plan(args, paths, outpaint_plan)
+        print(geometry_line)
+    elif getattr(args, "seed_image", None):
         print("--- Phase 0: seed image ---")
         print("Would validate %s (readable image, every edge >= %dpx, aspect 1:3 to 3:1), "
               "derive the video geometry from it, and write a scaled story-model copy "
@@ -4366,6 +4568,8 @@ def _print_dry_run_plan(args):
                       "--seed", str(args.image_seed)]
         if getattr(args, "seed_image", None):
             phase2_cmd += ["--seed-image", args.seed_image]
+            if getattr(args, "seed_outpaint", False):        # seed outpaint spec 2.5: Phase 0's conformed seed
+                phase2_cmd[-1] = _seed_conform_paths(paths["story_dir"])["conformed"]
             if getattr(args, "seed_edit", None):
                 phase2_cmd[-1] = _seed_edit_paths(paths["story_dir"])["edited"]
         if getattr(args, "global_stills_loras", None):
@@ -4494,7 +4698,12 @@ def main(argv=None):
         return 2
 
     if getattr(args, "seed_image", None):
-        if args.video_width is not None or args.video_height is not None:
+        if getattr(args, "seed_outpaint", False):        # seed outpaint spec 2.5: 1024x576 is its own size
+            if (args.video_width, args.video_height) not in ((None, None), SEED_OUTPAINT_SIZE):
+                print("Error: --seed-outpaint renders at 1024x576; omit --video-width/--video-height or give "
+                      "1024 and 576", file=sys.stderr)
+                return 2
+        elif args.video_width is not None or args.video_height is not None:
             print("Error: video geometry is derived from --seed-image; omit "
                   "--video-width/--video-height", file=sys.stderr)
             return 2
@@ -4550,6 +4759,9 @@ def main(argv=None):
     if rc:
         return rc
     rc = _resolve_critic(args)
+    if rc:
+        return rc
+    rc = _resolve_seed_outpaint(args)
     if rc:
         return rc
     rc = _resolve_extra_refs(args)       # extra references XR4: after autotune and every edit resolver

@@ -252,6 +252,7 @@ FAKE_COMPOSE = (
     'const PICKED = {model: "qwen-edit-x", loras: [{id: "l"}]};\n'
     'const COMPOSE_PICKER = {selection: function () { return PICKED; }, select: function () {}};\n'
     'function composeSeedEditActive() { return true; }\n'
+    'function composeOutpaintActive() { return false; }\n'
     'function textOrNull() { return null; }\n'
     'function numberOrNull() { return null; }\n'
     'function collectLoras() { return []; }\n'
