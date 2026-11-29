@@ -403,14 +403,16 @@ def test_cl_t33_the_post_body(tmp_path):
 def test_cl_t34_batch_forks_are_unchanged():
     assert batch.COPY_FILES == {
         "render": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt", "catalog_loras.json",
-                   "manifest.json", "seed_edits.json"),
-        "stills": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt"),
+                   "manifest.json", "seed_edits.json", "seed-conformed.png", "seed_conform.json"),
+        "stills": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt", "seed-conformed.png",
+                   "seed_conform.json"),
         "replan": ()}
     assert batch.FIELD_LEVELS == {
         "model": "render", "gemma": "render", "video_loras": "render", "action_loras": "render",
         "frames": "render", "fps": "render", "no_low_ram": "render", "panel_timeout": "render",
         "width": "stills", "height": "stills", "stills_loras": "stills", "location_strength": "stills",
         "seed_edit_model": "stills", "seed_edit_loras": "stills", "extra_refs": "stills", "critic": "stills",
+        "seed_outpaint": "stills",
         "narrative": "replan", "goal": "replan", "panels": "replan", "length": "replan",
         "seed_upload": "replan", "mode": "replan", "characters": "replan", "locations": "replan",
         "narration": "replan", "story_model": "replan", "story_legacy": "replan", "judge": "replan",
@@ -418,9 +420,9 @@ def test_cl_t34_batch_forks_are_unchanged():
     root = subprocess.run(["git", "-C", WS, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if root.returncode != 0:
         pytest.skip("not a git checkout")
-    if subprocess.run(["git", "-C", WS, "cat-file", "-e", "acf6be3d34c367335d0a494baf627ab859bfb59d^{commit}"], capture_output=True).returncode:
-        pytest.skip("acf6be3d34c367335d0a494baf627ab859bfb59d is not in this checkout")
-    proc = subprocess.run(["git", "-C", WS, "diff", "--quiet", "acf6be3d34c367335d0a494baf627ab859bfb59d", "--", "movie_ui_batch.py"],
+    if subprocess.run(["git", "-C", WS, "cat-file", "-e", "dd69f8dcc54b7989dab3c11d27a20136a96b122d^{commit}"], capture_output=True).returncode:
+        pytest.skip("dd69f8dcc54b7989dab3c11d27a20136a96b122d is not in this checkout")
+    proc = subprocess.run(["git", "-C", WS, "diff", "--quiet", "dd69f8dcc54b7989dab3c11d27a20136a96b122d", "--", "movie_ui_batch.py"],
                           capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
