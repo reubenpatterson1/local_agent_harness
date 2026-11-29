@@ -1901,9 +1901,10 @@ def _seed_cell_budget():
     return w * h, max(_image_fit().MAX_CELLS, w, h)
 
 
-def _seed_geometry(seed_path):
+def _seed_geometry(seed_path, outpaint=False):
     """Validate seed_path and derive the video geometry from it, within the autotune
-    tier's area when that is on (_seed_cell_budget). Writes nothing.
+    tier's area when that is on (_seed_cell_budget). Writes nothing. With outpaint, the
+    area cap is SEED_OUTPAINT_CELLS and $LTX_MAX_AREA_CELLS is not read.
 
     Returns (violations, geometry, img): ([], (W, H, pad_px), the EXIF-oriented RGB
     image) on success, or ([one violation], None, None) at the first problem."""
@@ -1921,7 +1922,10 @@ def _seed_geometry(seed_path):
         return (["--seed-image is degenerate: %dx%d (each edge must be at least %d px)"
                  % (img.size[0], img.size[1], SEED_MIN_EDGE)], None, None)
     try:
-        geometry = fit.derive_video_dims(*img.size, *(_seed_cell_budget() or ()))
+        if outpaint:
+            geometry = fit.derive_video_dims(img.width, img.height, SEED_OUTPAINT_CELLS, fit.MAX_CELLS)
+        else:
+            geometry = fit.derive_video_dims(*img.size, *(_seed_cell_budget() or ()))
     except ValueError as e:
         return [str(e)], None, None
     return [], geometry, img
@@ -2038,7 +2042,7 @@ def _phase0_seed_outpaint(args, paths):
     movie (scaled, or extended by one Qwen edit with the original pasted back), point args.seed_image at
     seed-conformed.png and write the story model's copy of it. Returns 0; 1 when the conform failed (args
     unchanged); 2 for a bad seed or an unwritable copy."""
-    violations, _geometry, img = _seed_geometry(args.seed_image)
+    violations, _geometry, img = _seed_geometry(args.seed_image, outpaint=True)
     if violations:
         for v in violations:
             print("Error: %s" % v, file=sys.stderr)
@@ -4440,7 +4444,8 @@ def _print_dry_run_plan(args):
     if getattr(args, "seed_image", None):
         # Resolve Phase 0's geometry before printing anything, so a bad seed fails the
         # dry run exactly as it would fail Phase 0 (exit 2). Nothing is written.
-        violations, geometry, img = _seed_geometry(args.seed_image)
+        violations, geometry, img = _seed_geometry(
+            args.seed_image, outpaint=bool(getattr(args, "seed_outpaint", False)))
         if violations and violations[0].startswith("--seed-image needs Pillow"):
             args.video_width, args.video_height = "<W>", "<H>"
             geometry_line = ("video geometry: derived from the seed at Phase 0 "

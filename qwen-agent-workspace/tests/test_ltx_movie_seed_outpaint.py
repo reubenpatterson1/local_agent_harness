@@ -394,3 +394,18 @@ def test_sot22_the_critic_in_phase_0(clean_env, monkeypatch):
         assert call["critic"] is want_critic and call["rounds"] == want_rounds and call["qe"] is want_qe, story_id
         assert (call["model_id"], call["loras"], call["seed"]) == ("qwen21-q4", [], 0), story_id
         assert len(loads) - before == (1 if want_critic is not None else 0), story_id
+
+
+def test_sot29_outpaint_ignores_the_area_cap_env(clean_env, capsys, monkeypatch):
+    tmp = clean_env["tmp"]
+    monkeypatch.setattr(movie, "_seed_conform", _raise)
+    monkeypatch.setattr(movie, "_qwen_edit", _raise)
+    seed = _seed(tmp, (1600, 1200))
+    for value in ("abc", "20"):
+        monkeypatch.setenv("LTX_MAX_AREA_CELLS", value)
+        rc, out = _main(capsys, "--seed-image", seed, "--seed-outpaint")
+        assert rc == 0, (value, out.err)
+        if value == "20":
+            assert "Warning: LTX_MAX_AREA_CELLS=20 asks for at most 20 cells" in out.out
+        rc, out = _main(capsys, "--seed-image", seed)
+        assert rc == 2, value
