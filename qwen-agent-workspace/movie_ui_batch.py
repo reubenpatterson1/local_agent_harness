@@ -33,13 +33,14 @@ LEVEL_LABELS = {"render": "Render", "stills": "New stills", "replan": "Re-plan"}
 FIXED_KEYS = ("ws", "action", "story_id", "overwrite_movie", "redo")
 GROUPS = (("panels", "length"),
           ("width", "height", "seed_upload", "seed_edit_model", "seed_edit_loras", "extra_refs", "critic",
-           "seed_outpaint"))
+           "seed_outpaint", "qwen_stills_model", "qwen_stills_loras"))
 FORK_SUFFIX_RE = re.compile(r"-b([0-9]+)-v[0-9]+$")
 
 # Spec 2.1 (BF4, BK1): the level of every editable DEFAULT_FIELDS key.
 FIELD_LEVELS = {
     "model": "render", "gemma": "render", "video_loras": "render", "action_loras": "render",
     "frames": "render", "fps": "render", "no_low_ram": "render", "panel_timeout": "render",
+    "qwen_stills_model": "stills", "qwen_stills_loras": "stills",
     "width": "stills", "height": "stills", "stills_loras": "stills", "location_strength": "stills",
     "seed_edit_model": "stills", "seed_edit_loras": "stills", "extra_refs": "stills", "critic": "stills",
     "seed_outpaint": "stills",
@@ -52,7 +53,7 @@ FIELD_LEVELS = {
 # Spec 2.6 (BF16): the allowlist of the files a fork copies, by level.
 COPY_FILES = {
     "render": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt", "catalog_loras.json",
-               "manifest.json", "seed_edits.json", "seed-conformed.png", "seed_conform.json"),
+               "manifest.json", "seed_edits.json", "qwen_stills.json", "seed-conformed.png", "seed_conform.json"),
     "stills": ("story.md", "plan.json", "story_checks.json", "story_prompt.txt", "seed-conformed.png",
                "seed_conform.json"),
     "replan": (),
@@ -231,6 +232,13 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
         fork["critic"] = False              # rule 12f: no critic without an edit
     if fork["mode"] != "shots":
         fork["critic"] = False              # rule 12f: the critic is for shots mode only
+    # Qwen stills spec 2.10: Qwen-Image-2.1 stills need shots mode and no seed (rule 12h); a fork of a Qwen stills run
+    # keeps the variant's critic, else the original's (which the width/height rule above cleared for the seed edit),
+    # whatever the order of the variant's keys.
+    if fork["mode"] != "shots" or fork["seed_upload"] is not None:
+        fork["qwen_stills_model"] = fork["qwen_stills_loras"] = None
+    elif fork["qwen_stills_model"] is not None and orig["seed_upload"] is None:
+        fork["critic"] = json.loads(json.dumps(variant["settings"].get("critic", orig["critic"])))
     fork["narrative"], warnings = edit_prompt(orig["narrative"], variant["prompt"], story_id)
     return orig, fork, warnings
 

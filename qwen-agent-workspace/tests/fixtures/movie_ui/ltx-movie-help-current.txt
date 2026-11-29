@@ -55,6 +55,13 @@ options:
                         with --seed-edit-model ID: a registry LoRA of that
                         model's family, 0 < SCALE <= 2 (repeatable); none
                         listed means no LoRA
+  --qwen-stills-model ID
+                        with --shots and without --seed-image: render every
+                        panel's still with this Qwen-Image-2.1 model, text to
+                        image, instead of Z-Image
+  --qwen-stills-lora ID=SCALE
+                        with --qwen-stills-model ID: a registry LoRA of the
+                        Qwen-Image-2.1 family, 0 < SCALE <= 2 (repeatable)
   --extra-ref PATH[:CAPTION]
                         an extra reference picture for every Qwen edit of the
                         run (repeatable)

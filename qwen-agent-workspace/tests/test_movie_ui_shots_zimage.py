@@ -44,7 +44,13 @@ FIELDS_AS_IS = ('    if (seedEdit && out.mode === "shots" && S.composeEngine ===
 DEFAULT_RESET = '    S.composeEngine = "qwen";\n    S.seedOrigin = origin;\n'
 FILL_LINE = ('    S.composeEngine = f.mode === "shots" && f.seed_upload && f.seed_edit_model === "as-is" ? "zimage" : '
              '"qwen";\n')
-LISTEN_LINE = '    $("#c-engine").addEventListener("change", function () { S.composeEngine = $("#c-engine").value; });\n'
+LISTEN_LINE = ('    $("#c-engine").addEventListener("change", function () {\n'
+               '      // Qwen stills spec 2.8: the choice of a shots movie without a seed is kept apart from the seeded '
+               'one.\n'
+               '      const seeded = ($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked;\n'
+               '      if ($("#c-mode").value === "shots" && !seeded) { S.composeStillsEngine = $("#c-engine").value; }\n'
+               '      else { S.composeEngine = $("#c-engine").value; }\n'
+               '    });\n')
 CHAINED = ('    if (mode === "chained") {\n'
            '      return [seeded ? ["seed", "The seed: panel 1 is the seed, as-is or a Qwen edit (below)"]\n')
 VALUES = "].map(function (c) { return composeEngines(c[0], c[1]).map(function (o) { return o[0]; }); })));"
