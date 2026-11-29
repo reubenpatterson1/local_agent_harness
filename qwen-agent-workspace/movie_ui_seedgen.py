@@ -95,6 +95,7 @@ BUILTIN_QWEN_LORAS = (
 QWEN_MODEL_IDS = tuple(m["id"] for m in QWEN_MODELS)
 BUILTIN_QWEN_LORA_IDS = tuple(l["id"] for l in BUILTIN_QWEN_LORAS)
 DEFAULT_QWEN_MODEL = "qwen21-q4"
+TEXT_TO_IMAGE_FAMILY = "qwen21"     # the only family that draws from text alone (character/location engine spec 2.1)
 LEGACY_QWEN_MODEL = "qwen2511-q4"
 SCALE_MAX = 2.0
 LORAS_MSG = "loras must be a list of {id, scale}"
@@ -270,6 +271,18 @@ def qwen_model(model_id):
         if entry["id"] == model_id:
             return entry
     return None
+
+
+def text_to_image_error(model_id):
+    """None when registry model model_id can make a picture from text alone, with no reference image (a
+    TEXT_TO_IMAGE_FAMILY model), else the refusal text
+    (docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md, Section 2.1). model_id must be a
+    registry ID."""
+    if qwen_model(model_id)["family"] == TEXT_TO_IMAGE_FAMILY:
+        return None
+    ids = [m["id"] for m in QWEN_MODELS if m["family"] == TEXT_TO_IMAGE_FAMILY]
+    return ("%s edits a source image and cannot make a picture from text alone; text-made stills need %s or %s"
+            % (model_id, ", ".join(ids[:-1]), ids[-1]))
 
 
 def user_loras_path():

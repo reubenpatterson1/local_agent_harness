@@ -478,8 +478,7 @@ def test_qet15_the_optional_edit_key(env):
     for bad, text in _bad_edits():
         assert _raises(ll.validate_location, dict(data, edit=bad)) == "edit: " + text, bad
     text_location = lt.harbour(lib)
-    assert _raises(ll.validate_location, dict(text_location, edit=EDIT)) == (
-        "edit: only a photo location records an edit model")
+    ll.validate_location(dict(text_location, edit=EDIT), name="harbour-street")
     ll.validate_location(text_location, name="harbour-street")
     sources = []
     for rel in ("location_lib.py", "character_lib.py"):
@@ -488,3 +487,17 @@ def test_qet15_the_optional_edit_key(env):
     assert _code_of(sources[0], "_edit_problem") == _code_of(sources[1], "_edit_problem")
     for name in ("_OPTIONAL_KEYS", "_EDIT_KEYS", "_EDIT_MODEL_KEYS", "_EDIT_LORA_KEYS"):
         assert getattr(ll, name) == getattr(cl, name), name
+
+
+# --- QCLT6 (Qwen engine for character and location creation, spec 2.3): a text location's edit key -----------
+
+def test_qclt6_a_text_location_records_its_qwen_engine(env):
+    data = lt.harbour(env["locations"])
+    ll.validate_location(dict(data, edit=EDIT), name="harbour-street")
+    data["edit"] = json.loads(json.dumps(EDIT))
+    ll.write_location(data)
+    assert ll.load_location("harbour-street")["edit"] == EDIT
+    for bad, text in _bad_edits():
+        assert _raises(ll.validate_location, dict(data, edit=bad)) == "edit: " + text, bad
+    del data["edit"]
+    ll.validate_location(data, name="harbour-street")
