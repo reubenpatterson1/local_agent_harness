@@ -1,7 +1,9 @@
 """location_lib -- the location library's schema, validation, triggers, resolution and plan reader.
 
 Stdlib only. This module is the single owner of the location.json schema (schema_version 1, with
-the optional edit key of docs/superpowers/specs/2026-11-03-qwen-edit-models-design.md), of the
+the optional edit key of docs/superpowers/specs/2026-11-03-qwen-edit-models-design.md: on a photo
+location its photo-edit model, on a text location the Qwen-Image-2.1 model that draws its stills,
+docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md), of the
 location name, description and trigger rules, of resolving pinned locations (--location NAME)
 into LocationPin records, and of reading a story's plan.json for the panels set at a pinned
 location. bin/location list/show import it at top level; bin/ltx-movie, bin/ltx-story-manifest
@@ -310,8 +312,6 @@ def validate_location(data, name=None):
         raise LocationError("status: %r requires a dataset with at least %d kept stills"
                             % (data["status"], MIN_KEEP))
     if "edit" in data:
-        if data["source"] != "photos":
-            raise LocationError("edit: only a photo location records an edit model")
         problem = _edit_problem(data["edit"])
         if problem is not None:
             raise LocationError("edit: " + problem)

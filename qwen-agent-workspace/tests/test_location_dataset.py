@@ -1874,10 +1874,11 @@ def test_qet13_a_photo_create_records_the_selection(env, monkeypatch, tmp_path, 
 
 def test_qet14_the_options_need_a_photo_location(env, monkeypatch, tmp_path, capsys):
     fakes = _Fakes(monkeypatch)
-    photo_only = "Error: --qwen-model and --lora apply only to photo locations"
-    for extra in ({"qwen_model": "qwen21-q4"}, {"lora": ["uncensored=1"]}):
+    engine_kept = "Error: " + ld.ENGINE_KEPT % "harbour-street"
+    for extra, text in (({"lora": ["uncensored=1"]}, "Error: --lora needs --qwen-model"),
+                        ({"qwen_model": "qwen2511-q4"}, "Error: " + NO_TEXT % "qwen2511-q4")):
         assert ld.create(_create_args(description=lt.HARBOUR_DESC, **extra)) == 2, extra
-        assert _err_line(capsys) == photo_only
+        assert _err_line(capsys) == text
     assert not os.path.exists(os.path.join(env["locations"], "harbour-street"))
     assert ld.create(_create_args(description=lt.HARBOUR_DESC)) == 0
     path = os.path.join(env["locations"], "harbour-street", "location.json")
@@ -1885,7 +1886,7 @@ def test_qet14_the_options_need_a_photo_location(env, monkeypatch, tmp_path, cap
         before = f.read()
     assert "edit" not in json.loads(before)
     assert ld.create(_create_args(regenerate=True, qwen_model="qwen21-q4")) == 2
-    assert _err_line(capsys) == photo_only
+    assert _err_line(capsys) == engine_kept
     with open(path, encoding="utf-8") as f:
         assert f.read() == before
     paths = _photos(tmp_path, 2)
@@ -1954,3 +1955,264 @@ def test_qe_review_focus_3_a_24_photo_location_needs_no_editor(env, monkeypatch,
     assert manifest["generator"] == "photos only" and "edit" not in manifest
     assert _record(env, "old-mill")["edit"] == qwen_edit.settings("qwen21-q4", UNC)
     assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("edit model:")] == []
+
+
+# --- Qwen engine for character and location creation (docs/superpowers/specs/2026-11-28-qwen-character-location-
+# engine-design.md, Section 6.2: QCLT7-QCLT14, and the plan's Review Focus 3) -------------------------------------
+
+QWEN_FAILURE = "Qwen-Image-2.1 q4 child exited 1: boom"
+NO_TEXT = ("%s edits a source image and cannot make a picture from text alone; text-made stills need qwen21-q4, "
+           "qwen21-q8 or qwen21-bf16")
+LOCATION_KEPT = ("--qwen-model and --lora apply only to photo locations and to text locations created with "
+                 "--qwen-model; %s was drawn by Z-Image, and --regenerate keeps the image engine a location was "
+                 "created with")
+
+
+class _FakeRunJobs(object):
+    """Spec 6's fake of qwen_edit.run_jobs (installed by the constructor). It records each call as a dict of its
+    arguments (jobs and loras deep-copied) plus "existed", whether each job's output existed when the call started;
+    appends "qwen:<number of jobs>" to events and, with fakes, ({"jobs": jobs}, "run_jobs") to fakes.child_specs, so
+    _Fakes(rounds=...) advances per Qwen round. Then: raise_at[call] is raised (1-based call index); on call
+    failure_at every job fails with QWEN_FAILURE and no file is written; otherwise each job gets a width x height RGB
+    PNG at its output_path, except the (call, n) pairs in blocked (status "blocked", no file)."""
+
+    def __init__(self, monkeypatch, events=None, blocked=(), failure_at=None, fakes=None, raise_at=None):
+        self.calls, self.events, self.blocked = [], events, set(blocked)
+        self.failure_at, self.fakes, self.raise_at = failure_at, fakes, dict(raise_at or {})
+        monkeypatch.setattr(qwen_edit, "run_jobs", self)
+
+    def __call__(self, model_id, loras, jobs, width, height, skill, work_dir, log_path=None, on_result=None,
+                 noun="job"):
+        self.calls.append({"model_id": model_id, "loras": json.loads(json.dumps(loras)),
+                           "jobs": json.loads(json.dumps(jobs)), "width": width, "height": height, "skill": skill,
+                           "work_dir": work_dir, "log_path": log_path, "noun": noun,
+                           "existed": [os.path.exists(job["output_path"]) for job in jobs]})
+        index = len(self.calls)
+        if self.events is not None:
+            self.events.append("qwen:%d" % len(jobs))
+        if self.fakes is not None:
+            self.fakes.child_specs.append(({"jobs": json.loads(json.dumps(jobs))}, "run_jobs"))
+        if index in self.raise_at:
+            raise self.raise_at[index]
+        if index == self.failure_at:
+            return ([{"n": job["n"], "output_path": job["output_path"], "status": "failed", "seconds": None}
+                     for job in jobs], QWEN_FAILURE)
+        results = []
+        for job in jobs:
+            if (index, job["n"]) in self.blocked:
+                results.append({"n": job["n"], "output_path": job["output_path"], "status": "blocked",
+                                "seconds": 1.0})
+                continue
+            Image.new("RGB", (width, height), (60, 90, 120)).save(job["output_path"])
+            results.append({"n": job["n"], "output_path": job["output_path"], "status": "ok", "seconds": 1.0})
+        return results, None
+
+
+def _qwen_create(**kw):
+    """A text create of harbour-street with seed 7 and qwen21-q4 + uncensored @ 1 (spec QCLT7)."""
+    args = dict(description=lt.HARBOUR_DESC, seed=7, qwen_model="qwen21-q4", lora=["uncensored=1"])
+    args.update(kw)
+    return _create_args(**args)
+
+
+def _no_zimage(*args):
+    pytest.fail("the Z-Image child ran")
+
+
+# --- QCLT7 (QCLK3): a Qwen text create ---------------------------------------------------------------------------
+
+def test_qclt7_a_qwen_text_create(env, monkeypatch, capsys):
+    fakes = _Fakes(monkeypatch)
+    floors = _floors(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    monkeypatch.setattr(character_dataset, "run_zimage_child", _no_zimage)
+    assert ld.create(_qwen_create()) == 0
+    ldir = os.path.join(env["locations"], "harbour-street")
+    stills = os.path.join(ldir, "stills")
+    (call,) = run.calls
+    assert (call["model_id"], call["loras"], call["width"], call["height"], call["skill"]) == (
+        "qwen21-q4", UNC, 1024, 640, "location_qwen_text")
+    assert call["jobs"] == [{"n": n, "seed": 7, "prompt": ld.gen_prompt(view, time, weather, lt.HARBOUR_DESC),
+                             "source": None, "sources": [],
+                             "stage_path": os.path.join(stills, "loc_%02d.pending.png" % n),
+                             "output_path": _loc(stills, n)}
+                            for n, (view, time, weather) in enumerate(ld.VARIANTS, start=1)]
+    assert re.fullmatch(re.escape(os.path.join(ldir, "logs")) + r"/\d{8}T\d{6}Z-qwen-text", call["work_dir"])
+    assert call["log_path"] == call["work_dir"] + ".log"
+    assert fakes.server_calls == ["stop", "qwen:24", "restore-wait"]
+    assert floors == [20.0]
+    assert fakes.checks() == [(ld.CHECK_TEXT_PROMPT.replace("@@DESCRIPTION@@", lt.HARBOUR_DESC),
+                               ["file:" + _loc(stills, n)]) for n in range(1, 25)]
+    data = _record(env)
+    assert (data["edit"], data["source"], data["photos"]) == (qwen_edit.settings("qwen21-q4", UNC), "text", [])
+    assert (data["status"], data["dataset"]["kept"]) == ("untrained", 24)
+    manifest = _manifest(env)
+    text = qwen_edit.generator_text("qwen21-q4", UNC)
+    assert (manifest["generator"], manifest["edit"], manifest["variant_set"]) == (text, data["edit"], "outdoor")
+    keys = list(manifest)
+    assert keys[keys.index("generator") + 1:] == ["edit", "variant_set", "rounds", "items"]
+    out = capsys.readouterr().out.splitlines()
+    for line in ("=== qwen-text: 24 stills ===", "image engine: %s" % text,
+                 "Running: Qwen-Image-2.1 q4 text-to-image of 24 stills; log: %s" % call["log_path"]):
+        assert line in out, line
+
+
+# --- QCLT8: an indoor description keeps the indoor variant set -----------------------------------------------------
+
+def test_qclt8_an_indoor_qwen_text_create(env, monkeypatch):
+    fakes = _Fakes(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_create_args(name="nyc-subway", description=SUBWAY_DESC, seed=7, qwen_model="qwen21-q4")) == 0
+    stills = os.path.join(env["locations"], "nyc-subway", "stills")
+    (call,) = run.calls
+    assert [(j["prompt"], j["seed"], j["output_path"]) for j in call["jobs"]] == [
+        (ld.indoor_prompt(view, light, SUBWAY_DESC), 7, _loc(stills, n))
+        for n, (view, light) in enumerate(ld.INDOOR_VARIANTS, start=1)]
+    assert call["loras"] == [] and _manifest(env, "nyc-subway")["variant_set"] == "indoor"
+
+
+# --- QCLT9: the top-up rounds stay Qwen and zero-reference --------------------------------------------------------
+
+def test_qclt9_qwen_top_up_rounds(env, monkeypatch):
+    first = dict((n, dict(PASS, match_score=5)) for n in range(4, 17))
+    fakes = _Fakes(monkeypatch, rounds=[first, first, {}])
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_qwen_create()) == 0
+    stills = os.path.join(env["locations"], "harbour-street", "stills")
+    assert [len(c["jobs"]) for c in run.calls] == [24, 13, 13]
+    for r, call in ((2, run.calls[1]), (3, run.calls[2])):
+        assert [(j["n"], j["output_path"], j["seed"], j["source"], j["sources"]) for j in call["jobs"]] == [
+            (i, _loc(stills, n), ld.topup_seed(7, r, n), None, []) for i, n in enumerate(range(4, 17), start=1)]
+        assert call["work_dir"].endswith("-qwen-text-round%d" % r)
+        assert call["existed"] == [False] * 13
+    assert [r["kept"] for r in _manifest(env)["rounds"]] == [11, 11, 24]
+    assert fakes.server_calls == ["stop", "qwen:24", "restore-wait", "stop", "qwen:13", "restore-wait",
+                                  "stop", "qwen:13", "restore-wait"]
+
+
+# --- QCLT10 (QCLK6): qwen2511 cannot draw a text location ---------------------------------------------------------
+
+def test_qclt10_qwen2511_is_refused_for_text_stills(env, monkeypatch, capsys):
+    fakes = _Fakes(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    for model in ("qwen2511-q4", "qwen2511-bf16"):
+        assert ld.create(_create_args(description=lt.HARBOUR_DESC, qwen_model=model)) == 2, model
+        assert _err_line(capsys) == "Error: " + NO_TEXT % model
+    assert not os.path.exists(os.path.join(env["locations"], "harbour-street")) and run.calls == []
+    assert ld.create(_qwen_create()) == 0
+    path = os.path.join(env["locations"], "harbour-street", "location.json")
+    with open(path, "rb") as f:
+        before = f.read()
+    assert ld.create(_create_args(regenerate=True, qwen_model="qwen2511-q4")) == 2
+    assert _err_line(capsys) == "Error: " + NO_TEXT % "qwen2511-q4"
+    with open(path, "rb") as f:
+        assert f.read() == before
+    assert len(run.calls) == 1
+
+
+# --- QCLT11 (QCLK1): a text create without the options stays Z-Image ----------------------------------------------
+
+def test_qclt11_a_text_create_without_options_stays_z_image(env, monkeypatch, capsys):
+    fakes = _Fakes(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_create_args(description=lt.HARBOUR_DESC, seed=7)) == 0
+    stills = os.path.join(env["locations"], "harbour-street", "stills")
+    ((spec, step),) = fakes.child_specs
+    assert step == "generate"
+    assert spec == {"jobs": [{"prompt": ld.gen_prompt(view, time, weather, lt.HARBOUR_DESC),
+                              "output_path": _loc(stills, n), "seed": 7, "width": 1024, "height": 640}
+                             for n, (view, time, weather) in enumerate(ld.VARIANTS, start=1)], "loras": None}
+    assert "edit" not in _record(env)
+    manifest = _manifest(env)
+    assert manifest["generator"] == "Z-Image" and "edit" not in manifest
+    assert run.calls == [] and fakes.server_calls == ["stop", "restore-wait"]
+    assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("image engine:")] == []
+
+
+# --- QCLT12 (F7): regenerate keeps the Qwen engine -----------------------------------------------------------------
+
+def test_qclt12_regenerate_keeps_the_qwen_engine(env, monkeypatch, capsys):
+    fakes = _Fakes(monkeypatch)
+    _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_qwen_create()) == 0
+    capsys.readouterr()
+    stills = os.path.join(env["locations"], "harbour-street", "stills")
+    fakes = _Fakes(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    monkeypatch.setattr(character_dataset, "run_zimage_child", _no_zimage)
+    writes = []
+    real_write = ll.write_location
+    monkeypatch.setattr(ll, "write_location", lambda d: writes.append((d["seed"], d.get("edit"))) or real_write(d))
+    assert ld.create(_create_args(regenerate=True, new_seed=True)) == 0
+    assert writes[0] == (8, qwen_edit.settings("qwen21-q4", UNC))
+    (call,) = run.calls
+    assert len(call["jobs"]) == 24 and set(j["seed"] for j in call["jobs"]) == {8}
+    out = capsys.readouterr().out.splitlines()
+    assert "seed: 7 -> 8" in out and "image engine: %s" % qwen_edit.generator_text("qwen21-q4", UNC) in out
+    assert sorted(os.listdir(stills)) == ["loc_%02d.png" % n for n in range(1, 25)]
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_create_args(regenerate=True, qwen_model="qwen21-q8")) == 0
+    assert _record(env)["edit"] == qwen_edit.settings("qwen21-q8", [])
+    assert (run.calls[0]["model_id"], run.calls[0]["loras"]) == ("qwen21-q8", [])
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_create_args(regenerate=True, description=lt.MILL_DESC)) == 0
+    assert run.calls[0]["jobs"][0]["prompt"] == ld.gen_prompt(*(ld.VARIANTS[0] + (lt.MILL_DESC,)))
+    assert _record(env)["edit"] == qwen_edit.settings("qwen21-q4", UNC)
+    assert sorted(os.listdir(stills)) == ["loc_%02d.png" % n for n in range(1, 25)]
+
+
+# --- QCLT13: a Z-Image record keeps Z-Image -------------------------------------------------------------------------
+
+def test_qclt13_a_z_image_record_keeps_z_image(env, monkeypatch, capsys):
+    assert ld.ENGINE_KEPT == LOCATION_KEPT and ld.TEXT_SKILL == "location_qwen_text"
+    assert not hasattr(ld, "PHOTO_ONLY")
+    fakes = _Fakes(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes)
+    assert ld.create(_create_args(description=lt.HARBOUR_DESC)) == 0
+    path = os.path.join(env["locations"], "harbour-street", "location.json")
+    with open(path, "rb") as f:
+        before = f.read()
+    for extra in ({"qwen_model": "qwen21-q4"}, {"lora": ["uncensored=1"]}):
+        assert ld.create(_create_args(regenerate=True, **extra)) == 2, extra
+        assert _err_line(capsys) == "Error: " + LOCATION_KEPT % "harbour-street"
+        with open(path, "rb") as f:
+            assert f.read() == before
+    fakes = _Fakes(monkeypatch)
+    assert ld.create(_create_args(regenerate=True)) == 0
+    assert [step for _spec, step in fakes.child_specs] == ["generate"] and run.calls == []
+
+
+# --- QCLT14: a failed or unavailable Qwen child, and the editor preflight ----------------------------------------
+
+def test_qclt14_qwen_failures(env, monkeypatch, capsys):
+    fakes = _Fakes(monkeypatch)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, failure_at=1, fakes=fakes)
+    assert ld.create(_qwen_create()) == 1
+    (call,) = run.calls
+    assert _err_line(capsys) == "Error: %s; log: %s" % (QWEN_FAILURE, call["log_path"])
+    assert fakes.server_calls == ["stop", "qwen:24", "restore-wait"]
+    assert _record(env)["status"] == "dataset" and fakes.vlm_calls == []
+    monkeypatch.setattr(character_dataset, "edit_selection_problem", lambda model_id, loras: "X is unavailable: Y")
+    assert ld.create(_create_args(name="old-mill", description=lt.MILL_DESC, qwen_model="qwen21-q4")) == 2
+    assert _err_line(capsys) == "Error: X is unavailable: Y"
+    assert not os.path.exists(os.path.join(env["locations"], "old-mill"))
+    fakes = _Fakes(monkeypatch)
+    _FakeRunJobs(monkeypatch, events=fakes.server_calls, fakes=fakes, raise_at={1: qwen_edit.Unavailable("gone")})
+    assert ld.create(_create_args(name="dock-one", description=lt.TEMPLE_DESC, qwen_model="qwen21-q4")) == 1
+    assert _err_line(capsys) == "Error: gone"
+    assert fakes.server_calls == ["stop", "qwen:24", "restore-wait"]
+
+
+# --- Review Focus 3: a Qwen top-up round whose child fails ----------------------------------------------------------
+
+def test_qcl_review_focus_3_a_qwen_top_up_round_that_fails(env, monkeypatch, capsys):
+    first = dict((n, dict(PASS, match_score=5)) for n in range(4, 17))
+    fakes = _Fakes(monkeypatch, rounds=[first, first, {}])
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls, failure_at=2, fakes=fakes)
+    assert ld.create(_qwen_create()) == 1
+    assert _err_line(capsys) == "Error: %s; log: %s" % (QWEN_FAILURE, run.calls[1]["log_path"])
+    assert fakes.server_calls == ["stop", "qwen:24", "restore-wait", "stop", "qwen:13", "restore-wait"]
+    data = _record(env)
+    assert (data["status"], data["dataset"]["kept"]) == ("dataset", 11)
+    assert data["edit"] == qwen_edit.settings("qwen21-q4", UNC)
+    assert [r["round"] for r in _manifest(env)["rounds"]] == [1]

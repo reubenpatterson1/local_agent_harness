@@ -13,6 +13,11 @@ MULTI_REFERENCE_TIMEOUT_FACTOR x n / 2 jobs; a job may list at most its model's 
 memory floor grows by reference_gib for every image above two
 (docs/superpowers/specs/2026-11-13-extra-reference-images-design.md).
 
+Text-to-image (docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md): run_text_jobs runs
+jobs with no reference image ("source" None, "sources" []) through the same mflux child, for the Qwen-Image-2.1
+models only (movie_ui_seedgen.text_to_image_error); character_dataset and location_dataset call it for a
+descriptor character's reference still and a text location's stills.
+
 Environment: SEED_EDIT_MFLUX_PYTHON (default ~/mflux-edit/.venv/bin/python), SEED_EDIT_QWENEDIT_SCRIPT
 (default <ws>/character_dataset.py), HF_HUB_CACHE and HF_HOME (the default hub), Z_IMAGE_HF_HOME (the
 Z-Image hub, through movie_ui_lib.zimage_hub) and HOME. The LoRAs come from movie_ui_seedgen.qwen_loras():
@@ -647,3 +652,35 @@ def run_jobs(model_id, loras, jobs, width, height, skill, work_dir, log_path=Non
                 "status": done[job["n"]][0] if job["n"] in done else "failed",
                 "seconds": done[job["n"]][1] if job["n"] in done else None} for job in jobs]
     return results, failure
+
+
+# ---------------------------------------------------------------------------
+# Text-to-image (character/location engine spec 2.2)
+# ---------------------------------------------------------------------------
+
+def text_to_image_problem(model_id):
+    """None when registry model model_id can make a picture from text alone, else the refusal text."""
+    return seedgen.text_to_image_error(model_id)
+
+
+def text_jobs(items):
+    """run_jobs job dicts for Qwen text-to-image: one per item {"prompt", "seed", "output_path", ...} (other keys
+    ignored), numbered from 1, with no reference image ("source" None, "sources" []), staged as
+    <output stem>.pending.png. The items are not changed."""
+    return [{"n": i, "seed": item["seed"], "prompt": item["prompt"], "source": None, "sources": [],
+             "stage_path": os.path.splitext(item["output_path"])[0] + ".pending.png",
+             "output_path": item["output_path"]} for i, item in enumerate(items, 1)]
+
+
+def run_text_jobs(model_id, loras, items, width, height, skill, log_path):
+    """Run text_jobs(items) in one Qwen child (run_jobs, work directory log_path without ".log", logged to
+    log_path) and return (report, failure): report is {"jobs": [{"output_path", "status", "seconds"}]} in items
+    order (run_edit_child's shape), failure None or run_jobs's failure text. Raises Unavailable when model_id
+    cannot make a picture from text alone, or as run_jobs does."""
+    problem = text_to_image_problem(model_id)
+    if problem is not None:
+        raise Unavailable(problem)
+    results, failure = run_jobs(model_id, loras, text_jobs(items), width, height, skill, log_path[:-len(".log")],
+                                log_path=log_path)
+    return {"jobs": [{"output_path": r["output_path"], "status": r["status"], "seconds": r["seconds"]}
+                     for r in results]}, failure

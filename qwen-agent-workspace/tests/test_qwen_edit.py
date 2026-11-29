@@ -405,3 +405,100 @@ def test_qet11_imports_and_the_new_files(tmp_path):
         "tests/test_movie_ui_shots_seed.py", "image_critic.py", "bin/image-critic", "tests/test_image_critic.py",
         "tests/test_movie_ui_critic.py", "seed_conform.py", "tests/test_seed_conform.py",
         "tests/test_ltx_movie_seed_outpaint.py", "tests/test_movie_ui_outpaint.py"]
+
+
+# --- QCLT1-QCLT5 (Qwen engine for character and location creation, spec 2.1-2.2): text to image ---------------
+
+NO_TEXT = ("%s edits a source image and cannot make a picture from text alone; text-made stills need qwen21-q4, "
+           "qwen21-q8 or qwen21-bf16")
+
+
+def test_qclt1_text_to_image_error():
+    assert seedgen.TEXT_TO_IMAGE_FAMILY == "qwen21"
+    for model_id in ("qwen21-q4", "qwen21-q8", "qwen21-bf16"):
+        assert seedgen.text_to_image_error(model_id) is None and qe.text_to_image_problem(model_id) is None
+    for model_id in ("qwen2511-q4", "qwen2511-bf16"):
+        assert seedgen.text_to_image_error(model_id) == qe.text_to_image_problem(model_id) == NO_TEXT % model_id
+
+
+def _text_items(tmp):
+    stills = os.path.join(tmp, "stills")
+    return [{"prompt": "a grey studio portrait", "seed": 5, "output_path": os.path.join(stills, "char_01.png"),
+             "width": 1024, "height": 640},
+            {"prompt": "a harbour at dawn", "seed": 9, "output_path": os.path.join(stills, "loc_02.png"),
+             "width": 1024, "height": 640}]
+
+
+def test_qclt2_text_jobs(tmp_path):
+    items = _text_items(str(tmp_path))
+    before = json.loads(json.dumps(items))
+    stills = os.path.join(str(tmp_path), "stills")
+    assert qe.text_jobs(items) == [
+        {"n": 1, "seed": 5, "prompt": "a grey studio portrait", "source": None, "sources": [],
+         "stage_path": os.path.join(stills, "char_01.pending.png"), "output_path": os.path.join(stills, "char_01.png")},
+        {"n": 2, "seed": 9, "prompt": "a harbour at dawn", "source": None, "sources": [],
+         "stage_path": os.path.join(stills, "loc_02.pending.png"), "output_path": os.path.join(stills, "loc_02.png")}]
+    assert items == before
+
+
+def test_qclt3_run_text_jobs(tmp_path, monkeypatch):
+    items = _text_items(str(tmp_path))
+    log = os.path.join(str(tmp_path), "logs", "x.log")
+    calls = []
+
+    def recorder(model_id, loras, jobs, width, height, skill, work_dir, log_path=None, on_result=None, noun="job"):
+        calls.append(((model_id, loras, jobs, width, height, skill, work_dir), log_path))
+        return [{"n": j["n"], "output_path": j["output_path"], "status": "ok", "seconds": 2.0} for j in jobs], None
+
+    monkeypatch.setattr(qe, "run_jobs", recorder)
+    report, failure = qe.run_text_jobs("qwen21-q4", UNC, items, 1024, 640, "location_qwen_text", log)
+    assert calls == [(("qwen21-q4", UNC, qe.text_jobs(items), 1024, 640, "location_qwen_text",
+                       os.path.join(str(tmp_path), "logs", "x")), log)]
+    assert failure is None
+    assert report == {"jobs": [{"output_path": item["output_path"], "status": "ok", "seconds": 2.0} for item in items]}
+    monkeypatch.setattr(qe, "run_jobs", lambda *a, **k: (
+        [{"n": 1, "output_path": "o.png", "status": "failed", "seconds": None}], "boom"))
+    assert qe.run_text_jobs("qwen21-q4", UNC, items[:1], 1024, 640, "location_qwen_text", log) == (
+        {"jobs": [{"output_path": "o.png", "status": "failed", "seconds": None}]}, "boom")
+    monkeypatch.setattr(qe, "run_jobs", lambda *a, **k: pytest.fail("run_jobs ran for qwen2511-q4"))
+    with pytest.raises(qe.Unavailable) as info:
+        qe.run_text_jobs("qwen2511-q4", [], items, 1024, 640, "location_qwen_text", log)
+    assert str(info.value) == NO_TEXT % "qwen2511-q4"
+
+
+def test_qclt4_zero_reference_jobs_through_the_mflux_child(env):
+    py, _snapshot, _lora = _mflux_ready(env)
+    out = os.path.join(env["tmp"], "out")
+    os.makedirs(out)
+    items = [{"prompt": "view %d" % n, "seed": 20 + n, "output_path": os.path.join(out, "loc_%02d.png" % n)}
+             for n in (1, 2, 3)]
+    jobs = qe.text_jobs(items)
+    assert qe.jobs_timeout(jobs) == 3600
+    results, failure = qe.run_jobs("qwen21-q4", UNC, jobs, 1024, 640, "location_qwen_text",
+                                   os.path.join(env["tmp"], "work"))
+    assert failure is None and [r["status"] for r in results] == ["ok"] * 3
+    (call,) = st.stub_calls(py)
+    assert call["spec"]["jobs"] == [{"n": j["n"], "seed": j["seed"], "prompt": j["prompt"], "source": None,
+                                     "sources": [], "output_path": j["stage_path"]} for j in jobs]
+    assert env["calls"]["safety"] == [{"skill": "location_qwen_text", "prompt": j["prompt"], "size": (1024, 640)}
+                                      for j in jobs]
+    assert [os.path.isfile(item["output_path"]) for item in items] == [True] * 3
+
+
+def test_qclt5_the_child_takes_zero_images(monkeypatch, tmp_path, capsys):
+    import seed_edit_mflux_child as child
+    monkeypatch.setattr(child, "exit_with_parent", lambda poll_s=2.0: None)
+    monkeypatch.setattr(child.importlib.metadata, "version", lambda name: "0.24.0")
+    record = st.child_fakes(monkeypatch)
+    tmp = str(tmp_path)
+    spec = {"family": "qwen21", "model_path": os.path.join(tmp, "model"), "lora_paths": [], "lora_scales": [],
+            "width": 64, "height": 40, "steps": 40, "guidance": 1.0, "scheduler": "linear",
+            "jobs": [{"n": 1, "seed": 5, "prompt": "a grey studio portrait", "source": None, "sources": [],
+                      "output_path": os.path.join(tmp, "1.png")}]}
+    path = os.path.join(tmp, "zero.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(spec, f)
+    assert child.main(["--spec", path]) == 0
+    assert [kwargs["image_paths"] for _name, kwargs in record["generate"]] == [[]]
+    assert os.path.isfile(os.path.join(tmp, "1.png"))
+    capsys.readouterr()

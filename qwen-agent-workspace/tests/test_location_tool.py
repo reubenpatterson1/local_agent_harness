@@ -510,3 +510,18 @@ def test_qet19_the_create_options(env):
     assert (args.qwen_model, args.lora) == ("qwen21-q4", ["uncensored=1", "viggle-turbo=0.5"])
     args = tool.build_parser().parse_args(["create", "old-mill"])
     assert (args.qwen_model, args.lora) == (None, None)
+
+
+# --- QCLT15 (Qwen engine for character and location creation, spec 2.5): the help and the docstring ----------
+
+def test_qclt15_the_qwen_text_help(env):
+    create = _subprocess(["create", "--help"])
+    assert create.returncode == 0
+    text = " ".join(create.stdout.split())
+    assert ("text locations: a Qwen-Image-2.1 model (qwen21-q4, qwen21-q8, qwen21-bf16) draws the 24 stills instead "
+            "of Z-Image") in text
+    doc = " ".join(tool.__doc__.split())
+    assert "text stills stay Z-Image" not in doc
+    assert ("Without --photo the 24 stills are drawn from --description by Z-Image, or, with --qwen-model (a "
+            "Qwen-Image-2.1 model: qwen21-q4, qwen21-q8 or qwen21-bf16), by Qwen-Image-2.1 text-to-image; "
+            "--regenerate keeps the engine a location was created with.") in doc

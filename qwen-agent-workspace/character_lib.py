@@ -481,8 +481,6 @@ def validate_character(data, name=None):
         raise CharacterError("status: %r requires a dataset with at least %d kept stills"
                              % (data["status"], MIN_KEEP))
     if "edit" in data:
-        if data["source"].get("type") != "seed_image":
-            raise CharacterError("edit: only a seed-image character records an edit model")
         problem = _edit_problem(data["edit"])
         if problem is not None:
             raise CharacterError("edit: " + problem)

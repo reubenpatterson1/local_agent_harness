@@ -23,6 +23,7 @@ sys.path.insert(0, WS)
 import character_dataset  # noqa: E402
 import character_lib  # noqa: E402
 import qwen_edit  # noqa: E402
+from test_location_dataset import QWEN_FAILURE, _FakeRunJobs  # noqa: E402
 
 TOOL_PATH = os.path.join(WS, "bin", "character")
 tool = importlib.machinery.SourceFileLoader("character_tool", TOOL_PATH).load_module()
@@ -896,17 +897,17 @@ def test_qet20_a_seed_create_records_the_selection(tmp_path, lib_dir, monkeypatc
 
 def test_qet21_the_options_need_a_seed_image(tmp_path, lib_dir, monkeypatch, capsys):
     _Fakes(monkeypatch, scores=[9] * 24)
-    seed_only = "Error: --qwen-model and --lora apply only to seed-image characters\n"
-    for extra in (("--qwen-model", "qwen21-q4"), ("--lora", "uncensored=1")):
+    for extra, text in ((("--lora", "uncensored=1"), "Error: --lora needs --qwen-model\n"),
+                        (("--qwen-model", "qwen2511-q4"), "Error: %s\n" % (NO_TEXT % "qwen2511-q4"))):
         assert tool.main(_ronin_create(*extra)) == 2, extra
-        assert capsys.readouterr().err == seed_only
+        assert capsys.readouterr().err == text
     assert not os.path.exists(os.path.join(lib_dir, "ronin"))
     path = _ronin_dataset(lib_dir, monkeypatch, seed=9)
     capsys.readouterr()
     before = open(path).read()
     _Fakes(monkeypatch)
     assert tool.main(["create", "ronin", "--regenerate", "--qwen-model", "qwen21-q4"]) == 2
-    assert capsys.readouterr().err == seed_only and open(path).read() == before
+    assert capsys.readouterr().err == "Error: %s\n" % (CHARACTER_KEPT % "ronin") and open(path).read() == before
     _Fakes(monkeypatch)
     assert tool.main(_kyra_seed_create(tmp_path, "--no-review", "--lora", "uncensored=1")) == 2
     assert capsys.readouterr().err == "Error: --lora needs --qwen-model\n"
@@ -944,3 +945,372 @@ def test_qet22_regenerate_keeps_the_record_outside_the_dataset(tmp_path, lib_dir
     assert tool.main(["create", "kyra", "--regenerate", "--no-review"]) == 0
     assert "seed: 1 (unchanged)" in capsys.readouterr().out.splitlines()
     assert character_lib.load_character("kyra")["edit"] == qwen_edit.settings("qwen21-q4", UNC)
+
+
+# --- Qwen engine for character and location creation (docs/superpowers/specs/2026-11-28-qwen-character-location-
+# engine-design.md, Section 6.3: QCLT17-QCLT27, and the plan's Review Focus 1, 2 and 5) --------------------------
+
+_REAL_RUN_EDIT_CHILD = character_dataset.run_edit_child
+NO_TEXT = ("%s edits a source image and cannot make a picture from text alone; text-made stills need qwen21-q4, "
+           "qwen21-q8 or qwen21-bf16")
+CHARACTER_KEPT = ("--qwen-model and --lora apply only to seed-image characters and to descriptor characters created "
+                  "with --qwen-model; %s was drawn by Z-Image, and --regenerate keeps the image engine a character was "
+                  "created with")
+TWO_SOURCE_QWEN = ("CHARACTER_TWO_SOURCE is set, but the two-source dataset is Z-Image only and cannot use the Qwen "
+                   "engine; unset CHARACTER_TWO_SOURCE, or create the character without --qwen-model")
+
+
+def _no_zimage(*args):
+    pytest.fail("the Z-Image child ran")
+
+
+def _qwen_fakes(monkeypatch, scores, answers=None, **run_kw):
+    """Spec 6's character Qwen setup: _Fakes(scores=scores); the real run_edit_child, so the 23 edits reach the fake
+    run_jobs through _run_registry_edit; a Z-Image child that fails the test; image_data_url naming each image
+    ("file:<path>"); and a vlm_call wrapper that appends "check" to fakes.server_calls and the call's image urls to
+    fakes.images, then answers answers[k] for the k-th VLM call (1-based; a string is returned, an exception raised)
+    or delegates to the _Fakes VLM. Returns (fakes, _FakeRunJobs(events=fakes.server_calls, **run_kw))."""
+    fakes = _Fakes(monkeypatch, scores=scores)
+    fakes.images = []
+    answers = dict(answers or {})
+    inner = character_dataset.vlm_call
+
+    def _vlm(content_parts, max_tokens=600):
+        fakes.server_calls.append("check")
+        fakes.images.append([p["image_url"]["url"] for p in content_parts if p["type"] == "image_url"])
+        answer = answers.get(len(fakes.images))
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is not None:
+            return answer
+        return inner(content_parts, max_tokens)
+
+    monkeypatch.setattr(character_dataset, "vlm_call", _vlm)
+    monkeypatch.setattr(character_dataset, "run_edit_child", _REAL_RUN_EDIT_CHILD)
+    monkeypatch.setattr(character_dataset, "run_zimage_child", _no_zimage)
+    monkeypatch.setattr(character_dataset, "image_data_url", lambda path, max_side=768: "file:" + path)
+    return fakes, _FakeRunJobs(monkeypatch, events=fakes.server_calls, **run_kw)
+
+
+def _monk_create(*extra):
+    return ["create", "monk", "--phrase", "the old monk", "--descriptor", RONIN_DESCRIPTOR, "--class", "man"] + list(
+        extra)
+
+
+def _manifest(lib_dir, name="ronin"):
+    with open(os.path.join(lib_dir, name, "dataset", "manifest.json")) as f:
+        return json.load(f)
+
+
+def _unparseable():
+    """Spec QCLT19's reason for three "no json" replies: "unparseable: " + the validator's error."""
+    try:
+        character_dataset.validate_check(character_dataset.extract_json("no json"))
+    except ValueError as e:
+        return "unparseable: %s" % e
+    raise AssertionError("no json parsed")
+
+
+# --- QCLT17 (QCLK2, QCLK5): a Qwen descriptor create ------------------------------------------------------------
+
+def test_qclt17_a_qwen_descriptor_create(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25)
+    floors = _floors(monkeypatch)
+    assert tool.main(_ronin_create("--seed", "5", "--qwen-model", "qwen21-q4", "--lora", "uncensored=1")) == 0
+    dataset = os.path.join(lib_dir, "ronin", "dataset")
+    stills = os.path.join(dataset, "stills")
+    char_01 = os.path.join(stills, "char_01.png")
+    reference, edits = run.calls
+    assert (reference["model_id"], reference["loras"], reference["width"], reference["height"],
+            reference["skill"]) == ("qwen21-q4", UNC, 1024, 640, "character_qwen_text")
+    assert reference["jobs"] == [{"n": 1, "seed": 5, "prompt": character_dataset.reference_prompt(RONIN_DESCRIPTOR),
+                                  "source": None, "sources": [],
+                                  "stage_path": os.path.join(stills, "char_01.pending.png"), "output_path": char_01}]
+    plan = [e for e in character_dataset.edit_plan() if e["n"] != 1]
+    assert (edits["model_id"], edits["loras"], edits["skill"]) == ("qwen21-q4", UNC, "character_edit")
+    assert edits["jobs"] == [{"n": i, "seed": 5, "prompt": e["prompt"], "source": char_01,
+                              "stage_path": os.path.join(stills, "char_%02d.pending.png" % e["n"]),
+                              "output_path": os.path.join(stills, "char_%02d.png" % e["n"])}
+                             for i, e in enumerate(plan, start=1)]
+    assert fakes.server_calls == (["stop", "qwen:1", "restore-wait", "check", "stop", "qwen:23", "restore-wait"]
+                                  + ["check"] * 24)
+    assert floors == [20.0, 20.0]
+    assert fakes.images[0] == ["file:" + char_01] * 2
+    assert fakes.images[1:] == [["file:" + char_01, "file:" + os.path.join(stills, "char_%02d.png" % n)]
+                                for n in range(1, 25)]
+    data = character_lib.load_character("ronin")
+    assert data["edit"] == qwen_edit.settings("qwen21-q4", UNC)
+    assert (data["dataset"]["reference"], data["dataset"]["total"], data["dataset"]["kept"], data["status"]) == (
+        "char_01", 24, 24, "untrained")
+    assert sorted(os.listdir(stills)) == ["char_%02d.png" % n for n in range(1, 25)]
+    for n in range(1, 25):
+        with Image.open(os.path.join(stills, "char_%02d.png" % n)) as img:
+            assert img.size == (1024, 640)
+    assert (len(os.listdir(os.path.join(dataset, "captions"))), len(os.listdir(os.path.join(dataset, "videos")))) == (
+        24, 24)
+    manifest = _manifest(lib_dir)
+    text = qwen_edit.generator_text("qwen21-q4", UNC)
+    assert (manifest["generator"], manifest["reference"], manifest["seed_image"]) == (text, "char_01", None)
+    keys = list(manifest)
+    assert keys[keys.index("generator") + 1:] == ["edit", "reference_attempts", "items"]
+    assert manifest["edit"] == data["edit"]
+    assert manifest["reference_attempts"] == [{"attempt": 1, "seed": 5, "identity_score": 9, "kept": True,
+                                               "reason": None}]
+    assert [item["gen_prompt"] for item in manifest["items"]] == (
+        [character_dataset.reference_prompt(RONIN_DESCRIPTOR)]
+        + [character_dataset.edit_prompt(*character_dataset.VARIANTS[n - 1]) for n in range(2, 25)])
+    out = capsys.readouterr().out.splitlines()
+    for line in ("image engine: %s" % text, "=== reference: char_01 attempt 1 of 3 (Qwen text-to-image, seed 5) ===",
+                 "reference char_01 attempt 1 of 3: kept (score 9)", "=== edit: 23 stills ===",
+                 "Running: Qwen-Image-2.1 q4 text-to-image of 1 stills; log: %s" % reference["log_path"]):
+        assert line in out, line
+    assert not os.path.exists(os.path.join(lib_dir, "ronin", "seed.png"))
+
+
+# --- QCLT18 (QCLK4): a blocked reference is retried with a derived seed ----------------------------------------
+
+def test_qclt18_a_blocked_reference_is_retried(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25, blocked={(1, 1)})
+    assert tool.main(_ronin_create("--seed", "5", "--qwen-model", "qwen21-q4")) == 0
+    seed2 = int(hashlib.sha256(b"character-reference:5:2").hexdigest()[:8], 16) & 2147483647
+    assert [[j["seed"] for j in c["jobs"]] for c in run.calls[:2]] == [[5], [seed2]]
+    assert run.calls[0]["work_dir"].endswith("-reference") and run.calls[1]["work_dir"].endswith("-reference-2")
+    assert len(run.calls) == 3 and len(run.calls[2]["jobs"]) == 23
+    assert set(j["seed"] for j in run.calls[2]["jobs"]) == {5}         # the edits keep the character seed (Q4)
+    assert fakes.server_calls[:9] == ["stop", "qwen:1", "restore-wait", "stop", "qwen:1", "restore-wait", "check",
+                                      "stop", "qwen:23"]
+    assert _manifest(lib_dir)["reference_attempts"] == [
+        {"attempt": 1, "seed": 5, "identity_score": None, "kept": False, "reason": "blocked by the content screen"},
+        {"attempt": 2, "seed": seed2, "identity_score": 9, "kept": True, "reason": None}]
+    out = capsys.readouterr().out.splitlines()
+    assert "reference char_01 attempt 1 of 3: dropped (blocked by the content screen)" in out
+    assert "=== reference: char_01 attempt 2 of 3 (Qwen text-to-image, seed %d) ===" % seed2 in out
+
+
+# --- QCLT19: a low or unparseable reference score is retried -------------------------------------------------
+
+def test_qclt19_a_low_or_unparseable_reference_is_retried(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [5, 8] + [9] * 24)
+    assert tool.main(_ronin_create("--seed", "5", "--qwen-model", "qwen21-q4")) == 0
+    assert [[j["seed"] for j in c["jobs"]] for c in run.calls[:2]] == [[5], [character_dataset.reference_seed(5, 2)]]
+    assert run.calls[1]["existed"] == [False]
+    assert [(a["identity_score"], a["reason"]) for a in _manifest(lib_dir)["reference_attempts"]] == [
+        (5, "score 5"), (8, None)]
+    assert "reference char_01 attempt 1 of 3: dropped (score 5)" in capsys.readouterr().out.splitlines()
+    fakes, run = _qwen_fakes(monkeypatch, [8] + [9] * 24, answers={1: "no json", 2: "no json", 3: "no json"})
+    assert tool.main(_monk_create("--qwen-model", "qwen21-q4")) == 0
+    assert [(a["identity_score"], a["reason"]) for a in _manifest(lib_dir, "monk")["reference_attempts"]] == [
+        (0, _unparseable()), (8, None)]
+
+
+# --- QCLT20 (QCLK4): three failed references abort --------------------------------------------------------------
+
+def test_qclt20_three_failed_references_abort(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [4], answers={2: "no json", 3: "no json", 4: "no json"}, blocked={(1, 1)})
+    assert tool.main(_ronin_create("--seed", "5", "--qwen-model", "qwen21-q4")) == 1
+    path = os.path.join(lib_dir, "ronin", "character.json")
+    assert capsys.readouterr().err == (
+        "Error: the reference still char_01 failed all 3 Qwen attempts (attempt 1: blocked by the content screen; "
+        "attempt 2: score 4; attempt 3: %s); edit the descriptor in %s and run bin/character create ronin "
+        "--regenerate (add --new-seed for new seeds)\n" % (_unparseable(), path))
+    assert [len(c["jobs"]) for c in run.calls] == [1, 1, 1]
+    assert fakes.server_calls == ["stop", "qwen:1", "restore-wait", "stop", "qwen:1", "restore-wait", "check",
+                                  "stop", "qwen:1", "restore-wait", "check", "check", "check"]
+    data = character_lib.load_character("ronin")
+    assert (data["status"], data["dataset"], data["seed"]) == ("dataset", None, 5)
+    assert data["edit"] == qwen_edit.settings("qwen21-q4", [])
+    assert os.path.isfile(os.path.join(lib_dir, "ronin", "dataset", "stills", "char_01.png"))
+
+
+# --- QCLT21: the reference seeds ---------------------------------------------------------------------------------
+
+def test_qclt21_reference_seed():
+    import random
+    assert (character_dataset.REFERENCE_ATTEMPTS, character_dataset.TEXT_SKILL) == (3, "character_qwen_text")
+    rng = random.Random(7)
+    for seed in [0, 5, 2147483647] + [rng.randrange(0, 2147483648) for _ in range(50)]:
+        assert character_dataset.reference_seed(seed, 1) == seed
+        derived = []
+        for attempt in (2, 3):
+            want = int(hashlib.sha256(("character-reference:%d:%d" % (seed, attempt)).encode("ascii"))
+                       .hexdigest()[:8], 16) & 2147483647
+            assert character_dataset.reference_seed(seed, attempt) == want
+            assert 0 <= want <= character_dataset.SEED_MAX
+            derived.append(want)
+        assert len(set(derived + [seed])) == 3, seed
+    assert character_dataset.reference_seed(0, 2) == 345009524
+    assert character_dataset.reference_prompt(RONIN_DESCRIPTOR) == character_dataset.gen_prompt(
+        "close-up", "facing the camera with a neutral expression", "a studio with a plain grey backdrop",
+        RONIN_DESCRIPTOR)
+
+
+# --- QCLT22 (QCLK6): qwen2511 cannot draw a descriptor character ------------------------------------------------
+
+def test_qclt22_qwen2511_is_refused_for_a_descriptor(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25)
+    for model in ("qwen2511-q4", "qwen2511-bf16"):
+        assert tool.main(_ronin_create("--qwen-model", model)) == 2, model
+        assert capsys.readouterr().err == "Error: %s\n" % (NO_TEXT % model)
+    assert not os.path.exists(os.path.join(lib_dir, "ronin")) and character_lib.registered_triggers() == {}
+    assert tool.main(_ronin_create("--qwen-model", "qwen21-q4")) == 0
+    path = os.path.join(lib_dir, "ronin", "character.json")
+    with open(path, "rb") as f:
+        before = f.read()
+    capsys.readouterr()
+    assert tool.main(["create", "ronin", "--regenerate", "--qwen-model", "qwen2511-q4"]) == 2
+    assert capsys.readouterr().err == "Error: %s\n" % (NO_TEXT % "qwen2511-q4")
+    with open(path, "rb") as f:
+        assert f.read() == before
+    assert len(run.calls) == 2
+
+
+# --- QCLT23 (D10): CHARACTER_TWO_SOURCE and the Qwen engine exclude each other ----------------------------------
+
+def test_qclt23_two_source_and_the_qwen_engine_exclude_each_other(lib_dir, monkeypatch, capsys):
+    _qwen_fakes(monkeypatch, [9] * 25)
+    assert tool.main(_ronin_create("--qwen-model", "qwen21-q4")) == 0
+    path = os.path.join(lib_dir, "ronin", "character.json")
+    with open(path, "rb") as f:
+        before = f.read()
+    capsys.readouterr()
+    monkeypatch.setenv("CHARACTER_TWO_SOURCE", "1")
+    assert tool.main(_monk_create("--qwen-model", "qwen21-q4")) == 2
+    assert capsys.readouterr().err == "Error: %s\n" % TWO_SOURCE_QWEN
+    assert not os.path.exists(os.path.join(lib_dir, "monk"))
+    assert tool.main(["create", "ronin", "--regenerate"]) == 2
+    assert capsys.readouterr().err == "Error: %s\n" % TWO_SOURCE_QWEN
+    with open(path, "rb") as f:
+        assert f.read() == before
+    fakes = _Fakes(monkeypatch, scores=[9] * 20)
+    assert tool.main(_monk_create()) == 0
+    ((spec, step),) = fakes.child_specs
+    assert step == "generate" and len(spec["jobs"]) == 20
+    assert [job["prompt"] for job in spec["jobs"]] == [e["prompt"]
+                                                      for e in character_dataset._dataset_plan(RONIN_DESCRIPTOR)]
+    assert sum(1 for job in spec["jobs"] if "image" in job) == 15
+    assert "edit" not in character_lib.load_character("monk")
+
+
+# --- QCLT24 (F7): regenerate keeps the image engine --------------------------------------------------------------
+
+def test_qclt24_regenerate_keeps_the_qwen_engine(lib_dir, monkeypatch, capsys):
+    _qwen_fakes(monkeypatch, [9] * 25)
+    assert tool.main(_ronin_create("--seed", "5", "--qwen-model", "qwen21-q4", "--lora", "uncensored=1")) == 0
+    dataset = os.path.join(lib_dir, "ronin", "dataset")
+    stale = os.path.join(dataset, "stale.txt")
+    with open(stale, "w") as f:
+        f.write("old")
+    capsys.readouterr()
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25)
+    assert tool.main(["create", "ronin", "--regenerate", "--new-seed"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "seed: 5 -> 6" in out and "image engine: %s" % qwen_edit.generator_text("qwen21-q4", UNC) in out
+    assert character_lib.load_character("ronin")["edit"] == qwen_edit.settings("qwen21-q4", UNC)
+    assert [[j["seed"] for j in c["jobs"]] for c in run.calls] == [[6], [6] * 23]
+    assert not os.path.exists(stale)
+    assert sorted(os.listdir(os.path.join(dataset, "stills"))) == ["char_%02d.png" % n for n in range(1, 25)]
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25)
+    assert tool.main(["create", "ronin", "--regenerate", "--qwen-model", "qwen21-q8"]) == 0
+    assert character_lib.load_character("ronin")["edit"] == qwen_edit.settings("qwen21-q8", [])
+    assert [c["model_id"] for c in run.calls] == ["qwen21-q8", "qwen21-q8"]
+
+
+def test_qclt24b_a_z_image_descriptor_character_keeps_z_image(lib_dir, monkeypatch, capsys):
+    path = _ronin_dataset(lib_dir, monkeypatch, seed=9)
+    capsys.readouterr()
+    with open(path, "rb") as f:
+        before = f.read()
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25)
+    for extra in (("--qwen-model", "qwen21-q4"), ("--lora", "uncensored=1")):
+        assert tool.main(["create", "ronin", "--regenerate"] + list(extra)) == 2, extra
+        assert capsys.readouterr().err == "Error: %s\n" % (CHARACTER_KEPT % "ronin")
+        with open(path, "rb") as f:
+            assert f.read() == before
+    fakes = _Fakes(monkeypatch, scores=[9] * 24)
+    assert tool.main(["create", "ronin", "--regenerate"]) == 0
+    assert [step for _spec, step in fakes.child_specs] == ["generate"] and run.calls == []
+
+
+# --- QCLT25 (QCLK1): a descriptor create without the options stays Z-Image --------------------------------------
+
+def test_qclt25_a_descriptor_create_without_options_stays_z_image(lib_dir, monkeypatch, capsys):
+    assert character_dataset.ENGINE_KEPT == CHARACTER_KEPT and character_dataset.TWO_SOURCE_QWEN == TWO_SOURCE_QWEN
+    assert not hasattr(character_dataset, "SEED_ONLY")
+    fakes = _Fakes(monkeypatch, scores=[9] * 24)
+    run = _FakeRunJobs(monkeypatch, events=fakes.server_calls)
+    assert tool.main(_ronin_create("--seed", "5")) == 0
+    stills = os.path.join(lib_dir, "ronin", "dataset", "stills")
+    ((spec, step),) = fakes.child_specs
+    assert step == "generate" and spec["loras"] is None
+    assert spec["jobs"] == [{"prompt": e["prompt"], "output_path": os.path.join(stills, "char_%02d.png" % e["n"]),
+                             "seed": 5, "width": 1024, "height": 640}
+                            for e in character_dataset._dataset_plan(RONIN_DESCRIPTOR)]
+    assert fakes.server_calls == ["stop", "restore-wait"] and run.calls == []
+    assert "edit" not in character_lib.load_character("ronin")
+    manifest = _manifest(lib_dir)
+    assert (manifest["generator"], manifest["reference"]) == ("Z-Image", "char_01")
+    assert "edit" not in manifest and "reference_attempts" not in manifest
+    assert [line for line in capsys.readouterr().out.splitlines() if line.startswith("image engine:")] == []
+
+
+# --- QCLT26 (QCLK5): a failure or an interrupt leaves the vision server restored ---------------------------------
+
+def test_qclt26_failures_and_interrupts_restore_the_vision_server(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25, failure_at=1)
+    assert tool.main(_ronin_create("--qwen-model", "qwen21-q4")) == 1
+    assert capsys.readouterr().err == "Error: %s; log: %s\n" % (QWEN_FAILURE, run.calls[0]["log_path"])
+    assert fakes.server_calls == ["stop", "qwen:1", "restore-wait"] and len(run.calls) == 1
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25, raise_at={2: KeyboardInterrupt()})
+    assert tool.main(_monk_create("--qwen-model", "qwen21-q4")) == 1
+    assert fakes.server_calls == ["stop", "qwen:1", "restore-wait", "check", "stop", "qwen:23", "restore"]
+    assert len(run.calls) == 2 and "Error: aborted;" in capsys.readouterr().err
+
+
+# --- QCLT27: the help and the docstring ----------------------------------------------------------------------------
+
+def test_qclt27_the_descriptor_qwen_help(lib_dir):
+    proc = subprocess.run([sys.executable, TOOL_PATH, "create", "--help"], capture_output=True, text=True,
+                          timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    text = " ".join(proc.stdout.split())
+    assert ("descriptor characters: a Qwen-Image-2.1 model (qwen21-q4, qwen21-q8, qwen21-bf16) draws the reference "
+            "still and edits it instead of Z-Image") in text
+    assert "[--trigger WORD] [--seed N] [--qwen-model ID] [--lora ID=SCALE ...]" in tool.__doc__
+    doc = " ".join(tool.__doc__.split())
+    assert "(CHARACTER_TWO_SOURCE with --qwen-model is refused)" in doc
+    assert "--regenerate keeps the engine a character was created with." in doc
+
+
+# --- Review Focus 1: Ctrl-C, or a movie-ui Cancel, while the reference still renders ----------------------------
+
+def test_qcl_review_focus_1_an_interrupt_during_the_reference_attempt(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [9] * 25, raise_at={1: KeyboardInterrupt()})
+    assert tool.main(_ronin_create("--qwen-model", "qwen21-q4")) == 1
+    assert fakes.server_calls == ["stop", "qwen:1", "restore"] and len(run.calls) == 1 and fakes.vlm_calls == []
+    assert capsys.readouterr().err.startswith("\nError: aborted; the stills made so far are kept in %s"
+                                              % os.path.join(lib_dir, "ronin", "dataset"))
+    assert character_lib.load_character("ronin")["status"] == "dataset"
+
+
+# --- Review Focus 2: the vision model fails while it checks the reference still --------------------------------
+
+def test_qcl_review_focus_2_the_vision_model_fails_on_the_reference(lib_dir, monkeypatch, capsys):
+    fakes, run = _qwen_fakes(monkeypatch, [], answers={1: RuntimeError("the vision model returned HTTP 500")})
+    assert tool.main(_ronin_create("--qwen-model", "qwen21-q4")) == 1
+    assert capsys.readouterr().err == "Error: the vision model returned HTTP 500\n"
+    assert fakes.server_calls == ["stop", "qwen:1", "restore-wait", "check"] and len(run.calls) == 1
+    assert character_lib.load_character("ronin")["status"] == "dataset"
+
+
+# --- Review Focus 5: a Qwen descriptor dataset that keeps too few stills ----------------------------------------
+
+def test_qcl_review_focus_5_too_few_kept_on_the_qwen_path(lib_dir, monkeypatch, capsys):
+    _qwen_fakes(monkeypatch, [9, 9] + [3] * 23)
+    assert tool.main(_ronin_create("--qwen-model", "qwen21-q4")) == 3
+    cdir = os.path.join(lib_dir, "ronin")
+    assert capsys.readouterr().err == (
+        'Error: only 1/24 stills kept (need 12); the dataset is kept in %s; edit "descriptor" in %s and run '
+        'bin/character create ronin --regenerate (add --new-seed for different stills)\n'
+        % (os.path.join(cdir, "dataset"), os.path.join(cdir, "character.json")))
+    data = character_lib.load_character("ronin")
+    assert (data["status"], data["dataset"]["kept"], data["dataset"]["reference"]) == ("dataset", 1, "char_01")
