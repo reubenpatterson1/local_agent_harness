@@ -28,7 +28,8 @@ WS = mt.WS
 UP = "a" * 64 + ".png"
 UNC = [{"id": "uncensored", "scale": 1}]
 RUN = "se-20261102-141500-a1b2"
-RULE_12F = "the image critic needs shots mode with a seed image and a Qwen seed edit model"
+RULE_12F = ("the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode with a "
+            "Qwen stills model")
 
 
 @pytest.fixture

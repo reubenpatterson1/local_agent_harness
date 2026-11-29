@@ -23,7 +23,7 @@
   const SEED_BACKEND_LABELS = {"zimage": "Z-Image img2img", "mflux": "mflux", "diffusers": "diffusers", "mflux-q4": "mflux q4", "diffusers-bf16": "diffusers bf16"};
   const S = {
     token: null, host: null, ws: null, workspaces: [], options: null, catalog: {video: [], stills: []},
-    characters: [], locations: [], location: null, locationPick: [], seedUpload: null, seedOrigin: null, composeEngine: "qwen", extraRefs: [], extraKey: "", extrasOn: false, composeAction: "story", story: null, character: null, action: null, selectedJob: null, logOffset: 0,
+    characters: [], locations: [], location: null, locationPick: [], seedUpload: null, seedOrigin: null, composeEngine: "qwen", extraRefs: [], extraKey: "", extrasOn: false, composeStillsEngine: "zimage", composeAction: "story", story: null, character: null, action: null, selectedJob: null, logOffset: 0,
     logBuffer: "", logLines: [], bannerKind: null, stopped: false, recentSeq: 0, trace: null, traceAgent: null, agents: [], recent: [], timers: {}
   };
   // Seed-folder spec SD27: one state box per folder mode (Compose and Characters); part(box, name)
@@ -50,6 +50,8 @@
   const CHARACTER_PICKER = qwenPicker("ch-cq", false);
   const CHARACTER_REGEN_PICKER = qwenPicker("ch-rq", false);
   const COMPOSE_PICKER = qwenPicker("c-sq", true);
+  const STILLS_PICKER = qwenPicker("c-st", false);
+  STILLS_PICKER.family = "qwen21";   // Qwen stills spec 2.8: only Qwen-Image-2.1 makes a still from text
 
   // --- helpers -------------------------------------------------------------------------
 
@@ -438,6 +440,10 @@
   // Shots Z-Image engine spec ZE12: the stills engines of each Compose cell (mode x seed), the default first.
   const ZIMAGE_SEED_NOTE = "Panel 1 is the seed. Every other panel is a Z-Image still from its own Image: text, " +
     "with the stills LoRAs of the characters, the locations, the catalog pick and the stills LoRA rows.";
+  // Qwen stills spec 2.8: the Qwen-Image-2.1 engine of a shots movie without a seed image.
+  const QWEN_STILLS_OPTION = ["qwen", "Qwen-Image-2.1: every panel's still from its Image: text alone"];
+  const QWEN_STILLS_NOTE = "Every panel's still is a Qwen-Image-2.1 picture made from its own Image: text, with no " +
+    "reference picture; Z-Image and its stills LoRAs are not used. Pick the model and LoRAs below.";
   function composeEngines(mode, seeded) {
     if (mode === "no_stills") { return [["none", "None: every clip is text-to-video"]]; }
     if (mode === "chained") {
@@ -451,7 +457,10 @@
 
   function composeEngineUpdate(mode) {
     const seeded = ($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked;
-    const options = composeEngines(mode, seeded);
+    const supported = (S.options && S.options.supported) || {};
+    // Qwen stills spec 2.8: a shots movie without a seed may render its stills with Qwen-Image-2.1.
+    const options = composeEngines(mode, seeded).concat(mode === "shots" && !seeded && supported.qwen_stills === true
+      ? [QWEN_STILLS_OPTION] : []);
     const values = options.map(function (o) { return o[0]; });
     const select = $("#c-engine");
     if (Array.prototype.map.call(select.options, function (o) { return o.value; }).join(",") !== values.join(",")) {
@@ -464,9 +473,10 @@
       });
     }
     const zimageSeed = mode === "shots" && seeded && S.composeEngine === "zimage";
-    select.value = zimageSeed ? "zimage" : values[0];
+    const qwenStills = mode === "shots" && !seeded && S.composeStillsEngine === "qwen" && values.indexOf("qwen") >= 0;
+    select.value = zimageSeed ? "zimage" : qwenStills ? "qwen" : values[0];
     select.disabled = options.length === 1;
-    $("#c-engine-note").textContent = zimageSeed ? ZIMAGE_SEED_NOTE : "";
+    $("#c-engine-note").textContent = zimageSeed ? ZIMAGE_SEED_NOTE : qwenStills ? QWEN_STILLS_NOTE : "";
     return select.value;
   }
 
@@ -577,7 +587,13 @@
       no_low_ram: $("#c-no-low-ram").checked, panel_timeout: numberOrNull("#c-panel-timeout"),
       overwrite_movie: $("#c-overwrite").checked, redo: []
     };
+    // Qwen stills spec 2.8: a shots movie without a seed sends the Qwen-Image-2.1 selection when that engine is chosen.
+    const qwenStills = out.mode === "shots" && !out.seed_upload && !byFolder && S.composeStillsEngine === "qwen"
+      && supported.qwen_stills === true ? STILLS_PICKER.selection() : null;
+    out.qwen_stills_model = qwenStills ? qwenStills.model : null;
+    out.qwen_stills_loras = qwenStills ? qwenStills.loras : null;
     out.critic = Boolean(seedEdit) && out.mode === "shots" && out.seed_edit_model !== "as-is" && S.composeEngine !== "zimage" && supported.critic !== false && $("#c-critic").checked;
+    if (qwenStills) { out.critic = supported.critic !== false && $("#c-st-critic").checked; }   // Qwen stills spec 2.8
     out.seed_outpaint = composeOutpaintActive() && $("#c-seed-outpaint").checked;
     // Shots Z-Image engine spec ZE13: a seeded shots movie's Z-Image engine is sent as the seed as-is.
     if (seedEdit && out.mode === "shots" && S.composeEngine === "zimage") {
@@ -694,6 +710,19 @@
       $("#c-run-all").disabled = true;
       const runReason = $("#c-run-all-reason");
       runReason.textContent = runReason.textContent ? runReason.textContent + "; " + seedEditReason : seedEditReason;
+    }
+    // Qwen stills spec 2.8: the Qwen-Image-2.1 picker and critic of a shots movie without a seed image.
+    const qwenStillsOn = mode === "shots" && engine === "qwen"
+      && !(($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked);
+    STILLS_PICKER.update();
+    show($("#c-st-qwen-box"), qwenStillsOn);
+    show($("#c-st-critic-box"), qwenStillsOn && !(S.options && S.options.supported && S.options.supported.critic === false));
+    const stillsReason = qwenStillsOn ? STILLS_PICKER.reason() : "";
+    $("#c-st-reason").textContent = stillsReason;
+    if (stillsReason) {
+      $("#c-run-all").disabled = true;
+      const runReason = $("#c-run-all-reason");
+      runReason.textContent = runReason.textContent ? runReason.textContent + "; " + stillsReason : stillsReason;
     }
     composeExtrasUpdate();
     // Seed-folder spec SD29: the folder mode of the Compose buttons.
@@ -973,6 +1002,9 @@
     S.seedOrigin = "job";
     S.composeEngine = f.mode === "shots" && f.seed_upload && f.seed_edit_model === "as-is" ? "zimage" : "qwen";
     COMPOSE_PICKER.select(f.seed_edit_model || "as-is", f.seed_edit_loras || []);
+    S.composeStillsEngine = f.mode === "shots" && !f.seed_upload && f.qwen_stills_model ? "qwen" : "zimage";   // Qwen stills spec 2.8
+    if (f.qwen_stills_model) { STILLS_PICKER.select(f.qwen_stills_model, f.qwen_stills_loras || []); }
+    $("#c-st-critic").checked = f.critic === true;
     S.extraRefs = (f.extra_refs || []).map(function (x) { return {upload_id: x.upload_id, caption: x.caption || ""}; });
     S.extraKey = "";
     $("#c-mode").value = f.mode || "chained";
@@ -1018,13 +1050,19 @@
       if (!event.target.classList.contains("lora-strength")) { preview(); }
     });
     panel.addEventListener("change", function () { updateComposeButtons(); preview(); });
-    $("#c-engine").addEventListener("change", function () { S.composeEngine = $("#c-engine").value; });
+    $("#c-engine").addEventListener("change", function () {
+      // Qwen stills spec 2.8: the choice of a shots movie without a seed is kept apart from the seeded one.
+      const seeded = ($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked;
+      if ($("#c-mode").value === "shots" && !seeded) { S.composeStillsEngine = $("#c-engine").value; }
+      else { S.composeEngine = $("#c-engine").value; }
+    });
     $("#c-add-video-lora").addEventListener("click", function () { loraRow("video"); });
     $("#c-add-stills-lora").addEventListener("click", function () { loraRow("stills"); });
     $("#c-seed-file").addEventListener("change", onSeedFile);
     $("#c-xr-add").addEventListener("click", function () { $("#c-xr-file").click(); });
     $("#c-xr-file").addEventListener("change", onExtraFile);
     COMPOSE_PICKER.listen(function () { updateComposeButtons(); preview(); });
+    STILLS_PICKER.listen(function () { updateComposeButtons(); preview(); });
     const composeBox = FOLDER_BOXES.compose;
     part(composeBox, "choose").addEventListener("click", function () { part(composeBox, "file").click(); });
     part(composeBox, "file").addEventListener("change", function () { onFolderPick(composeBox); });
@@ -2064,7 +2102,7 @@
   // <prefix>-qwen-box, -qwen-model, -steps, -loras, -qwen-note, -lora-<id>, -lora-scale-<id>, -lora-note-<id>.
   // asIs puts "Seed as-is (no edit)" first (Compose). Nothing touches the DOM before update().
   function qwenPicker(prefix, asIs) {
-    const p = {state: null, key: "", wanted: null};
+    const p = {state: null, key: "", wanted: null, family: null};
     function node(suffix) { return $("#" + prefix + suffix); }
     function rows() { return document.querySelectorAll("#" + prefix + "-loras .se-lora"); }
     function probe(id) {
@@ -2136,8 +2174,9 @@
       const cap = capability("seed_edit");
       const models = cap.models;
       const state = p.state;
+      const listed = registry.models.filter(function (m) { return !p.family || m.family === p.family; });
       function loraProbe(id) { return models && models.qwen.loras[id]; }
-      const ids = (asIs ? ["as-is"] : []).concat(registry.models.map(function (m) { return m.id; }));
+      const ids = (asIs ? ["as-is"] : []).concat(listed.map(function (m) { return m.id; }));
       if (select.options.length !== ids.length) {
         clear(select);
         ids.forEach(function (id) { select.appendChild(el("option", {value: id})); });
@@ -2150,13 +2189,13 @@
       });
       let chosen = state.model;
       if (!enabled(chosen)) {
-        const first = registry.models.filter(function (m) { return enabled(m.id); })[0];
+        const first = listed.filter(function (m) { return enabled(m.id); })[0];
         if (enabled(registry.default_model)) { chosen = registry.default_model; }
         else if (first) { chosen = first.id; }
       }
       state.model = chosen;
       select.value = chosen;
-      const parts = registry.models.filter(function (m) { return !enabled(m.id); }).map(function (m) {
+      const parts = listed.filter(function (m) { return !enabled(m.id); }).map(function (m) {
         return m.label + " — " + probe(m.id).reason;
       });
       node("-qwen-note").textContent = parts.length ? "Unavailable here: " + parts.join("; ") : "";

@@ -961,6 +961,7 @@ DEFAULT_FIELDS = {
     "story_model": None,
     "auto_lora": True, "narration": "full",
     "video_loras": [], "stills_loras": [],
+    "qwen_stills_model": None, "qwen_stills_loras": None,
     "characters": [], "locations": [], "location_strength": None, "action_loras": [],
     "story_legacy": False, "judge": False, "no_low_ram": False, "panel_timeout": None,
     "overwrite_movie": False, "redo": [],
@@ -976,6 +977,7 @@ FIELD_FLAGS = (
     ("model", ("--model",)), ("gemma", ("--gemma",)), ("story_model", ("--story-model",)),
     ("goal", ("--goal",)), ("shots", ("--shots",)), ("no_stills", ("--no-stills",)),
     ("video_loras", ("--lora",)), ("stills_loras", ("--stills-lora",)),
+    ("qwen_stills", ("--qwen-stills-model", "--qwen-stills-lora")),
     ("characters", ("--character",)), ("locations", ("--location",)),
     ("location_strength", ("--location-strength",)), ("action_loras", ("--action",)),
     ("auto_lora", ("--no-auto-lora",)), ("narration", ("--no-narration", "--speech-only")),
@@ -1067,6 +1069,11 @@ def build_argv(fields, ws_real, state, py=sys.executable):
         argv += ["--goal", goal_text(fields["goal"])]
     if fields["mode"] == "shots":
         argv.append("--shots")
+        if fields.get("qwen_stills_model") is not None and not fields["seed_upload"]:   # Qwen stills spec 2.7
+            argv += qwen_edit_flags("--qwen-stills-model", "--qwen-stills-lora", fields["qwen_stills_model"],
+                                    fields.get("qwen_stills_loras"))
+            if fields.get("critic") is True:
+                argv.append("--critic")
     elif fields["mode"] == "no_stills":
         argv.append("--no-stills")
     for item in ordered(fields["video_loras"]):
@@ -1169,14 +1176,44 @@ def _rule_seed_edit(fields):
     return errors
 
 
+QWEN_STILLS_MODELS = ("qwen21-q4", "qwen21-q8", "qwen21-bf16")   # bin/ltx-movie QWEN_STILLS_MODELS
+
+
+def _rule_qwen_stills(fields):
+    """V1 rule 12h (Qwen stills spec 2.7): the shape of the Qwen stills fields, and what they need."""
+    model, loras = fields.get("qwen_stills_model"), fields.get("qwen_stills_loras")
+    errors = []
+    if not (model is None or (isinstance(model, str) and SEED_EDIT_ID_RE.fullmatch(model))):
+        errors.append("qwen stills model must be a Qwen model ID")
+    elif model is not None and model not in QWEN_STILLS_MODELS:
+        errors.append("qwen stills model must be qwen21-q4, qwen21-q8 or qwen21-bf16: Qwen-Image-Edit-2511 cannot "
+                      "make a still from text alone")
+    if not (loras is None or (isinstance(loras, list) and len(loras) <= 4 and all(
+            isinstance(i, dict) and set(i) == {"id", "scale"} and isinstance(i["id"], str)
+            and SEED_EDIT_ID_RE.fullmatch(i["id"]) and _is_number(i["scale"]) for i in loras))):
+        errors.append("qwen stills LoRAs must be a list of at most 4 {id, scale} items")
+    if loras is not None and model is None:
+        errors.append("qwen stills LoRAs need a qwen stills model")
+    if model is not None and fields.get("mode") != "shots":
+        errors.append("a qwen stills model needs shots mode")
+    if model is not None and fields.get("seed_upload") is not None:
+        errors.append("a qwen stills model cannot be combined with a seed image: with a seed, the seed edit model "
+                      "chooses the stills engine")
+    return errors
+
+
 def _rule_critic(fields):
-    """V1 rule 12f (image critic spec 2.10): critic is a bool, and true only on a shots seed edit run."""
+    """V1 rule 12f (image critic spec 2.10, Qwen stills spec 2.7): critic is a bool, and true only on a shots run
+    whose stills are Qwen pictures."""
     critic = fields.get("critic", False)
     if not isinstance(critic, bool):
         return ["critic must be true or false"]
-    if critic and not (fields.get("mode") == "shots" and fields.get("seed_upload") is not None
-                       and fields.get("seed_edit_model") not in (None, "as-is")):
-        return ["the image critic needs shots mode with a seed image and a Qwen seed edit model"]
+    if critic and not ((fields.get("mode") == "shots" and fields.get("seed_upload") is not None
+                        and fields.get("seed_edit_model") not in (None, "as-is"))
+                       or (fields.get("mode") == "shots" and fields.get("seed_upload") is None
+                           and fields.get("qwen_stills_model") is not None)):
+        return ["the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode "
+                "with a Qwen stills model"]
     return []
 
 
@@ -1674,6 +1711,11 @@ def validate_fields(fields, ws_real, state):
                 and fields["stills_loras"]):
             errors.append("stills LoRAs do not apply in shots mode with a seed image: every panel's still is a "
                           "Qwen edit of the seed")
+    elif seed is None and mode == "shots" and fields.get("qwen_stills_model") is not None:
+        # Qwen stills spec 2.7: Z-Image stills LoRAs do not apply to Qwen-Image-2.1 stills.
+        if isinstance(fields.get("stills_loras"), list) and fields["stills_loras"]:
+            errors.append("stills LoRAs do not apply to Qwen stills: every panel's still is a Qwen-Image-2.1 "
+                          "picture made from its Image: text")
     errors += _rule_models(fields)                                           # 9
     errors += _rule_loras(fields, "video") + _rule_loras(fields, "stills")  # 11
     chars = fields.get("characters")                                         # 12
@@ -1686,6 +1728,7 @@ def validate_fields(fields, ws_real, state):
     errors += _rule_extra_refs(fields, state)                                # 12e
     errors += _rule_critic(fields)                                           # 12f
     errors += _rule_seed_outpaint(fields)                                    # 12g
+    errors += _rule_qwen_stills(fields)                                      # 12h
     errors += _rule_flags(fields)                                            # 13
     errors += _rule_action(fields)                                           # 14
     if fields.get("story_legacy") is True and (fields.get("judge") is True or fields.get("auto_lora") is False

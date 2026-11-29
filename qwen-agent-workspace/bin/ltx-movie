@@ -129,6 +129,13 @@ the scene around it with one Qwen edit, pastes the original back over the centre
 records seed_conform.json and writes seed-conformed.png, which replaces the seed for every later phase. It loads
 seed_conform.py by path, only with --seed-outpaint.
 
+Qwen stills (docs/superpowers/specs/2026-11-28-qwen-shots-stills-design.md): in shots mode without --seed-image,
+--qwen-stills-model ID (a Qwen-Image-2.1 model) renders every panel's still instead of Z-Image, text to image with no
+reference picture, from its own Image: and Style: text, in one Qwen child at twice the video size; screened,
+recorded in qwen_stills.json and reused on a rerun when nothing changed. Z-Image stills LoRAs do not apply, and a
+Z-Image run moves recorded Qwen stills aside before it renders. --critic works on these stills too.
+Qwen-Image-2.1 is under the non-commercial Qwen Research License.
+
 Extra references (docs/superpowers/specs/2026-11-13-extra-reference-images-design.md): --extra-ref PATH[:CAPTION]
 (repeatable, at most 9) adds the user's pictures (a location, a prop, a style) to every Qwen edit of the run, after
 the edit's own pictures (the seed, the context picture or the two cast stills), each named in the edit prompt by its
@@ -200,6 +207,14 @@ SHOTS_ZIMAGE_MOVE_WHY = "(a Qwen edit of the seed; the Z-Image engine renders th
 SHOTS_ZIMAGE_PLAN_WARNING = ("Warning: %s was planned for the Qwen engine (plan.json records the seed image), so its "
                              "Image: lines leave out the cast descriptions that Z-Image draws from; rerun with "
                              "--force-story to plan the story for Z-Image")
+# Qwen stills (docs/superpowers/specs/2026-11-28-qwen-shots-stills-design.md, QS2): with --shots and no --seed-image,
+# --qwen-stills-model renders every panel's still with Qwen-Image-2.1 from its Image: and Style: text alone.
+QWEN_STILLS_MODELS = ("qwen21-q4", "qwen21-q8", "qwen21-bf16")
+QWEN_STILLS_SKILL = "ltx_movie_qwen_stills"
+QWEN_STILLS_SCHEMA = "ltx-movie.qwen-stills.v1"
+QWEN_STILLS_LORA_NOTE = ("note: Z-Image stills LoRAs (character, location and catalog stills LoRAs) do not apply "
+                         "to Qwen stills; every panel's still is made from its Image: text without them")
+QWEN_STILLS_MOVE_WHY = "(a Qwen-Image-2.1 still; the Z-Image engine renders this panel again)"
 # Cast references (docs/superpowers/specs/2026-11-09-shots-multi-reference-stills-design.md, CR5), a test option: in
 # shots mode without a seed image, a panel whose Image: names two cast characters is one Qwen edit with both
 # characters' reference stills as Picture 1 and Picture 2.
@@ -470,10 +485,11 @@ def build_parser():
                          help="with --seed-edit-model ID: a registry LoRA of that model's family, 0 < SCALE <= 2 "
                               "(repeatable); none listed means no LoRA")
     parser.add_argument("--critic", dest="critic", action="store_true",
-                         help="with --shots, --seed-image and a Qwen --seed-edit-model ID: the local VLM (bin/story-server "
-                              "mlx-vision) judges every panel's seed edit for broken bodies between Qwen batches and "
-                              "re-edits the failures with new seeds; the best attempt is kept and flagged when none "
-                              "passes. See docs/superpowers/specs/2026-11-27-image-critic-design.md.")
+                         help="with --shots and either --seed-image with a Qwen --seed-edit-model ID or "
+                              "--qwen-stills-model ID: the local VLM (bin/story-server mlx-vision) judges every "
+                              "panel's Qwen still for broken bodies between Qwen batches and redoes the failures with "
+                              "new seeds; the best attempt is kept and flagged when none passes. See "
+                              "docs/superpowers/specs/2026-11-27-image-critic-design.md.")
     parser.add_argument("--critic-rounds", dest="critic_rounds", type=int, default=None, metavar="N",
                          help="with --critic: at most N redo rounds (0 to 4, default 2; 0 judges without redoing)")
     parser.add_argument("--seed-outpaint", dest="seed_outpaint", action="store_true",
@@ -591,6 +607,19 @@ def build_parser():
                          metavar="ID=SCALE",
                          help="with --cast-refs-model ID: a registry LoRA of that model's family, 0 < SCALE <= 2 "
                               "(repeatable); none listed means no LoRA")
+    parser.add_argument("--qwen-stills-model", dest="qwen_stills_model", default=None, metavar="ID",
+                         help="with --shots and without --seed-image: render every panel's still with this "
+                              "Qwen-Image-2.1 registry model (qwen21-q4, qwen21-q8, qwen21-bf16) instead of Z-Image, "
+                              "text to image with no reference picture, each from its own Image: text and the "
+                              "Style: text, in one Qwen child at twice the video size; screened with content safety "
+                              "and recorded in qwen_stills.json, and reused on a rerun when nothing changed. Z-Image "
+                              "stills LoRAs (characters, locations, the catalog) do not apply and --stills-lora is "
+                              "refused. Qwen-Image-2.1 is under the non-commercial Qwen Research License. See "
+                              "docs/superpowers/specs/2026-11-28-qwen-shots-stills-design.md.")
+    parser.add_argument("--qwen-stills-lora", dest="qwen_stills_loras", action="append", default=None,
+                         metavar="ID=SCALE",
+                         help="with --qwen-stills-model ID: a registry LoRA of the Qwen-Image-2.1 family, "
+                              "0 < SCALE <= 2 (repeatable); none listed means no LoRA")
     parser.add_argument("--seed-context", dest="seed_context_mode", choices=["still", "frame"], default=None,
                          help="a test option for --shots with --seed-image: every panel after the first is a "
                               "two-image Qwen edit of the seed (the people) and the previous panel's still (the "
@@ -1341,6 +1370,60 @@ def _resolve_cast_refs(args):
     return 0
 
 
+def _resolve_qwen_stills(args):
+    """--qwen-stills-model/--qwen-stills-lora (Qwen stills spec 2.4.1): sets args.qwen_stills to None (off) or
+    {"qwen_model": ID, "loras": [{"id", "scale"}]}. Returns 0, or 2 after one Error: line. A dry run and --story-only
+    read no weights."""
+    model, loras = args.qwen_stills_model, args.qwen_stills_loras
+    args.qwen_stills = None
+    if model is None:
+        if loras is not None:
+            print("Error: --qwen-stills-lora needs --qwen-stills-model", file=sys.stderr)
+            return 2
+        return 0
+    if not args.shots:
+        print("Error: --qwen-stills-model needs --shots: it renders the shots stills (chained mode keeps Z-Image for "
+              "panel 1)", file=sys.stderr)
+        return 2
+    if getattr(args, "seed_image", None):
+        print("Error: --qwen-stills-model cannot be combined with --seed-image: with a seed image --seed-edit-model "
+              "chooses the stills engine (a Qwen edit of the seed, or as-is for Z-Image)", file=sys.stderr)
+        return 2
+    if getattr(args, "cast_refs_model", None) is not None:
+        print("Error: --qwen-stills-model cannot be combined with --cast-refs-model: both choose the Qwen picture of "
+              "the same shots stills", file=sys.stderr)
+        return 2
+    if getattr(args, "stills_lora_path_specs", None):
+        print("Error: --stills-lora cannot be combined with --qwen-stills-model: Z-Image stills LoRAs do not apply to "
+              "Qwen stills", file=sys.stderr)
+        return 2
+    path = os.path.join(WS, "qwen_edit.py")
+    if not os.path.isfile(path):
+        print("Error: --qwen-stills-model needs %s, which this workspace does not have" % path, file=sys.stderr)
+        return 2
+    qe = _qwen_edit()
+    if model not in qe.MODEL_IDS:
+        print("Error: --qwen-stills-model must be one of %s" % ", ".join(QWEN_STILLS_MODELS), file=sys.stderr)
+        return 2
+    if model not in QWEN_STILLS_MODELS:
+        print("Error: --qwen-stills-model %s is refused: Qwen-Image-Edit-2511 only edits a picture it is given and "
+              "cannot make a still from text alone; choose qwen21-q4, qwen21-q8 or qwen21-bf16" % model,
+              file=sys.stderr)
+        return 2
+    try:
+        model_id, clean = qe.cli_selection(model, loras, "--qwen-stills-model", "--qwen-stills-lora")
+    except qe.SelectionError as e:
+        print("Error: %s" % e, file=sys.stderr)
+        return 2
+    if not args.dry_run and not args.story_only:
+        problem = qe.selection_problem(model_id, clean)
+        if problem is not None:
+            print("Error: --qwen-stills-model %s: %s" % (model_id, problem), file=sys.stderr)
+            return 2
+    args.qwen_stills = {"qwen_model": model_id, "loras": clean}
+    return 0
+
+
 def _resolve_seed_context(args):
     """--seed-context/--seed-context-order (seed context spec CX2): sets args.seed_context to None (off) or
     {"mode": the --seed-context value, "order": "seed-first" | "context-first"}. Returns 0, or 2 after one Error:
@@ -1393,9 +1476,10 @@ def _resolve_critic(args):
         print("Error: --critic cannot be combined with --seed-context: a redone still would change every later "
               "panel's context picture", file=sys.stderr)
         return 2
-    if not (args.shots and getattr(args, "seed_image", None) and getattr(args, "seed_edit", None)):
-        print("Error: --critic needs --shots with --seed-image and a Qwen --seed-edit-model ID: the image critic "
-              "judges the shots seed edits only", file=sys.stderr)
+    if not (args.shots and ((getattr(args, "seed_image", None) and getattr(args, "seed_edit", None))
+                            or getattr(args, "qwen_stills", None))):
+        print("Error: --critic needs --shots with --seed-image and a Qwen --seed-edit-model ID, or --shots with "
+              "--qwen-stills-model ID: the image critic judges Qwen stills only", file=sys.stderr)
         return 2
     path = os.path.join(WS, "image_critic.py")
     if not os.path.isfile(path):
@@ -2770,6 +2854,8 @@ def phase2_stills(args):
         if getattr(args, "seed_context", None):
             return _phase2_seed_context(args)     # seed context CX10: each still also sees the previous panel's
         return _phase2_shots_seed(args)       # shots seed edits SE8: every still is a Qwen edit of the seed
+    if getattr(args, "shots", False) and getattr(args, "qwen_stills", None):
+        return _phase2_qwen_stills(args)      # Qwen stills QS5: every still is a Qwen-Image-2.1 text-to-image render
     still_w, still_h = _still_size(args)
     cmd = [sys.executable, os.path.join(WS, "bin", "ltx-story-images"),
            "--story-md", paths["story_md"], "--out-dir", paths["images_dir"],
@@ -2897,12 +2983,14 @@ def _shots_missing_stills(args, panels):
     """The panels of one group whose still must be generated: those being redone, and those
     with no images/panel_NN.png. On the shots Z-Image seed path (shots Z-Image engine spec ZE6)
     also panel 1, which bin/ltx-story-images writes again from the seed, and every panel whose
-    still is a recorded Qwen edit."""
+    still is a recorded Qwen edit. Also every panel whose still is a recorded Qwen-Image-2.1 still (qwen_stills.json,
+    Qwen stills spec 2.5.6)."""
     images_dir = _story_paths(args.story_id)["images_dir"]
     redo = set(getattr(args, "redo_panels", None) or [])
     zimage = _shots_zimage_seed(args)
     qwen = _shots_qwen_stills(args) if zimage else {}
-    return [i for i in panels if i in redo or i in qwen or (zimage and i == 1)
+    text = _qwen_stills_recorded(args)
+    return [i for i in panels if i in redo or i in qwen or i in text or (zimage and i == 1)
             or not os.path.exists(os.path.join(images_dir, "panel_%02d.png" % i))]
 
 
@@ -2925,6 +3013,7 @@ def _phase2_shots(args, cmd, exclude=()):
     paths = _story_paths(args.story_id)
     if _shots_zimage_seed(args):
         _shots_zimage_prepare(args)        # shots Z-Image engine ZE6: the plan warning; Qwen stills moved aside
+    _qwen_stills_move_aside(args)          # Qwen stills QS7: recorded Qwen-Image-2.1 stills moved aside
     groups = _exclude_groups(_shots_stills_groups(paths["story_md"], getattr(args, "cast_members", None) or [],
                                                   getattr(args, "location_pins", None) or []), exclude)
     os.makedirs(paths["images_dir"], exist_ok=True)
@@ -3102,17 +3191,18 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
-def _shots_seed_prompts(story_md):
-    """[(n, prompt)] for every panel of story.md (shots seed edits spec SE11): SHOTS_SEED_EDIT_PREFIX, then panel
-    n's Image: text joined with the story's Style: text exactly as bin/ltx-story-images joins them. prompt is ""
-    for a panel with no Image: text; [] when story.md has no panels."""
+def _shots_seed_prompts(story_md, prefix=SHOTS_SEED_EDIT_PREFIX):
+    """[(n, prompt)] for every panel of story.md (shots seed edits spec SE11): SHOTS_SEED_EDIT_PREFIX (or prefix; ""
+    for the Qwen stills, Qwen stills spec 2.5.1), then panel n's Image: text joined with the story's Style: text
+    exactly as bin/ltx-story-images joins them. prompt is "" for a panel with no Image: text; [] when story.md has no
+    panels."""
     panels = _load_story_panels(story_md)
     if not panels:
         return []
     images = importlib.machinery.SourceFileLoader(
         "ltx_story_images_for_movie", os.path.join(WS, "bin", "ltx-story-images")).load_module()
     style = images._style_text(panels)
-    return [(n, SHOTS_SEED_EDIT_PREFIX + images._compose_prompt(p["image"], style) if p["image"].strip() else "")
+    return [(n, prefix + images._compose_prompt(p["image"], style) if p["image"].strip() else "")
             for n, p in enumerate(panels, start=1)]
 
 
@@ -3187,6 +3277,209 @@ def _shots_seed_lora_note(args):
         return True
     plan = _catalog_plan(args)
     return bool(plan and plan["loras"].get("stills"))
+
+
+def _qwen_stills_paths(story_dir):
+    """The Qwen stills' files in the story directory (Qwen stills spec 2.5.2)."""
+    return {"record": os.path.join(story_dir, "qwen_stills.json"),
+            "work": os.path.join(story_dir, "qwen_stills")}
+
+
+def _qwen_stills_recorded(args):
+    """{n: path} of every images/panel_NN.png that qwen_stills.json records as an ok Qwen still with the same sha256
+    (Qwen stills spec 2.5.2). Reads; never writes; {} when the record is missing."""
+    paths = _story_paths(args.story_id)
+    found = {}
+    record = _qwen_stills_paths(paths["story_dir"])["record"]
+    for n, entry in _shots_seed_entries(record, QWEN_STILLS_SCHEMA).items():
+        still = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+        if (entry.get("status") == "ok" and os.path.isfile(still)
+                and entry.get("still_sha256") == _sha256_file(still)):
+            found[n] = still
+    return found
+
+
+def _qwen_stills_move_aside(args, dry_run=False):
+    """The Z-Image shots path's guard (Qwen stills spec 2.5.6): every recorded Qwen still is moved into
+    <story>/redo/<stamp>-<pid>/images/ so Z-Image renders that panel again. With dry_run it prints the moves and
+    moves nothing. Prints nothing when there is no recorded Qwen still."""
+    stale = _qwen_stills_recorded(args)
+    if not stale:
+        return
+    paths = _story_paths(args.story_id)
+    archive = os.path.join(paths["story_dir"], "redo", "<UTC stamp>-<pid>" if dry_run else "%s-%d" % (
+        time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), os.getpid()), "images")
+    for n in sorted(stale):
+        moved = os.path.join(archive, os.path.basename(stale[n]))
+        if dry_run:
+            print("Would move %s -> %s %s" % (stale[n], moved, QWEN_STILLS_MOVE_WHY))
+            continue
+        os.makedirs(archive, exist_ok=True)
+        os.replace(stale[n], moved)
+        print("stills: moved %s -> %s %s" % (stale[n], moved, QWEN_STILLS_MOVE_WHY))
+
+
+def _qwen_stills_plan(args, qe):
+    """Phase 2's Qwen stills plan, read-only (Qwen stills spec 2.5.3): (error, plan). error is the text of an Error:
+    line or None; plan is {"prompts": [(n, prompt)], "size": (W, H), "keys": {n: key}, "entries": {n: entry},
+    "reuse": [n], "todo": [n]}. A panel is reused iff it is not a --redo panel, its entry is ok with every key item
+    equal, and images/panel_NN.png exists with the entry's still_sha256."""
+    paths = _story_paths(args.story_id)
+    files = _qwen_stills_paths(paths["story_dir"])
+    model_id, loras = args.qwen_stills["qwen_model"], args.qwen_stills["loras"]
+    prompts = _shots_seed_prompts(paths["story_md"], prefix="")
+    if not prompts:
+        return "%s has no panels to render" % paths["story_md"], None
+    for n, prompt in prompts:
+        if not prompt:
+            return ("panel %d of %s has no Image: description to render a Qwen still from"
+                    % (n, paths["story_md"])), None
+    size = _still_size(args)
+    settings = qe.settings(model_id, loras)
+    entries = _shots_seed_entries(files["record"], QWEN_STILLS_SCHEMA)
+    redo = set(getattr(args, "redo_panels", None) or [])
+    keys, reuse, todo = {}, [], []
+    for n, prompt in prompts:
+        keys[n] = dict(settings, prompt=prompt, seed=args.image_seed, width=size[0], height=size[1])
+        entry = entries.get(n)
+        path = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+        if (n not in redo and isinstance(entry, dict) and entry.get("status") == "ok"
+                and all(k in entry and entry[k] == v for k, v in keys[n].items())
+                and os.path.isfile(path) and entry.get("still_sha256") == _sha256_file(path)):
+            reuse.append(n)
+        else:
+            todo.append(n)
+    return None, {"prompts": prompts, "size": size, "keys": keys, "entries": entries, "reuse": reuse, "todo": todo}
+
+
+def _phase2_qwen_stills(args):
+    """Phase 2 in shots mode with --qwen-stills-model (Qwen stills spec 2.5.4): every panel's still is a
+    Qwen-Image-2.1 picture made from its own Image: (and Style:) text with no reference picture, in one
+    qwen_edit.run_jobs batch, screened with content safety, written to images/panel_NN.png at the still size and
+    recorded per panel in qwen_stills.json. Recorded stills of the same prompt, seed, size and settings are reused;
+    every other panel's existing still is moved aside first. Returns 0 or 1; a blocked or failed panel fails the phase
+    after the batch, with no fallback to Z-Image."""
+    qe = _qwen_edit()
+    paths = _story_paths(args.story_id)
+    files = _qwen_stills_paths(paths["story_dir"])
+    model_id, loras = args.qwen_stills["qwen_model"], args.qwen_stills["loras"]
+    label = qe.label(model_id)
+    error, plan = _qwen_stills_plan(args, qe)
+    if error is not None:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+    if _shots_seed_lora_note(args):
+        print(QWEN_STILLS_LORA_NOTE)
+    entries, todo, total = plan["entries"], plan["todo"], len(plan["prompts"])
+    if plan["reuse"]:
+        print("qwen stills: reusing the stills of panels %s (recorded Qwen stills of the same prompt, seed, size and "
+              "settings)" % _panel_list(plan["reuse"]))
+    if not todo:
+        print("qwen stills: every panel's still is a recorded Qwen still of the same prompt, seed, size and settings; "
+              "nothing to render")
+        return 0
+    os.makedirs(paths["images_dir"], exist_ok=True)
+    os.makedirs(files["work"], exist_ok=True)
+    archive = os.path.join(paths["story_dir"], "redo", "%s-%d" % (
+        time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), os.getpid()), "images")
+    for n in todo:
+        still = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+        if os.path.lexists(still):
+            os.makedirs(archive, exist_ok=True)
+            moved = os.path.join(archive, os.path.basename(still))
+            os.replace(still, moved)
+            print("qwen stills: moved %s -> %s (not a recorded Qwen still of this prompt, seed, size and settings)"
+                  % (still, moved))
+        for name in ("panel_%02d.png" % n, "panel_%02d.pending.png" % n):
+            if os.path.lexists(os.path.join(files["work"], name)):
+                os.remove(os.path.join(files["work"], name))
+        entries.pop(n, None)
+    _write_shots_seed_record(files["record"], entries, total, QWEN_STILLS_SCHEMA)
+    fit = _image_fit()
+    width, height = plan["size"]
+    prompts = dict(plan["prompts"])
+    print("qwen stills: %s; %dx%d, text to image with no reference picture; seed %d; panels %s of %d, each from its "
+          "own Image: text" % (qe.generator_text(model_id, loras), width, height, args.image_seed, _panel_list(todo),
+                               total))
+
+    def record_entry(n, status, seconds, error_text):
+        key = plan["keys"][n]
+        ok = status == "ok"
+        return {"n": n, "status": status, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "label": label, "prompt": key["prompt"], "seed": key["seed"], "width": key["width"],
+                "height": key["height"], "qwen_model": key["qwen_model"], "loras": key["loras"],
+                "steps": key["steps"], "scheduler": key["scheduler"],
+                "output": "qwen_stills/panel_%02d.png" % n if ok else None,
+                "still": "images/panel_%02d.png" % n if ok else None,
+                "still_sha256": (_sha256_file(os.path.join(paths["images_dir"], "panel_%02d.png" % n))
+                                 if ok else None),
+                "seconds": seconds, "error": error_text}
+
+    def on_result(result):
+        n = result["n"]
+        if result["status"] == "ok":
+            still = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+            fit.fit_letterbox(fit.load_oriented_rgb(result["output_path"]), width, height).save(
+                still + ".tmp", format="PNG")
+            os.replace(still + ".tmp", still)
+            print("panel %d -> %s (Qwen-Image-2.1 still, %.1fs)" % (n, still, result["seconds"]))
+        else:
+            print("panel %d BLOCKED: the content screen blocked the Qwen still" % n)
+        entries[n] = record_entry(n, result["status"], result["seconds"], None)
+        _write_shots_seed_record(files["record"], entries, total, QWEN_STILLS_SCHEMA)
+
+    def on_verdict(n, block):
+        entries[n]["critic"] = block
+        _write_shots_seed_record(files["record"], entries, total, QWEN_STILLS_SCHEMA)
+
+    def on_best(n, output_path):
+        still = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+        fit.fit_letterbox(fit.load_oriented_rgb(output_path), width, height).save(still + ".tmp", format="PNG")
+        os.replace(still + ".tmp", still)
+        entries[n]["still_sha256"] = _sha256_file(still)
+        _write_shots_seed_record(files["record"], entries, total, QWEN_STILLS_SCHEMA)
+        print("panel %d -> %s (critic: a better attempt of the Qwen still)" % (n, still))
+
+    jobs = [{"n": n, "seed": args.image_seed, "prompt": prompts[n], "source": None, "sources": [],
+             "stage_path": os.path.join(files["work"], "panel_%02d.pending.png" % n),
+             "output_path": os.path.join(files["work"], "panel_%02d.png" % n)} for n in todo]
+    try:
+        qe.wait_for_memory(qe.memory_floor(model_id, 0), label, tag="ltx-movie")
+        if getattr(args, "critic", False):
+            ic = _image_critic()
+            rounds = ic.DEFAULT_ROUNDS if args.critic_rounds is None else args.critic_rounds
+            results, failure = ic.edit_with_critic(qe, model_id, loras, jobs, width, height, QWEN_STILLS_SKILL,
+                                                   files["work"], rounds=rounds, total=total, on_result=on_result,
+                                                   on_verdict=on_verdict, on_best=on_best, noun="panel",
+                                                   tag="ltx-movie")
+        else:
+            results, failure = qe.run_jobs(model_id, loras, jobs, width, height, QWEN_STILLS_SKILL, files["work"],
+                                           on_result=on_result, noun="panel")
+    except qe.Unavailable as e:
+        results, failure = None, str(e)
+    status = dict((r["n"], r["status"]) for r in results or [])
+    ok = [n for n in todo if status.get(n) == "ok"]
+    blocked = [n for n in todo if status.get(n) == "blocked"]
+    failed = [n for n in todo if n not in ok and n not in blocked]
+    if failed and failure is None:
+        failure = "%s reported no result for panels %s" % (label, _panel_list(failed))
+    if failed:
+        for n in failed:
+            entries[n] = record_entry(n, "failed", None, failure)
+        _write_shots_seed_record(files["record"], entries, total, QWEN_STILLS_SCHEMA)
+    if failure is not None:
+        print("Error: the Qwen stills failed: %s (kept: %s; rendered on the next run: %s)"
+              % (failure, _panel_list(sorted(plan["reuse"] + ok)) or "none", _panel_list(sorted(failed + blocked))),
+              file=sys.stderr)
+    if blocked:
+        print("Error: the content screen blocked the Qwen still (%s) for panels %s of story %s; the movie stops here "
+              "rather than use an unscreened still or switch to Z-Image. Change those panels' Image: lines in %s, "
+              "then rerun: every other panel's recorded still is reused"
+              % (label, _panel_list(blocked), args.story_id, paths["story_md"]), file=sys.stderr)
+    if failure is not None or blocked:
+        return 1
+    print("qwen stills: %d panel stills written" % len(ok))
+    return 0
 
 
 def _phase2_shots_seed(args):
@@ -4259,6 +4552,7 @@ def _print_robust_phase1(args, paths):
 def _print_shots_stills_plan(args, cmd, exclude=()):
     """Phase 2's dry-run lines in shots mode (shots spec 5.8). Touches nothing. The panels in exclude (the
     cast-reference panels, cast refs spec CR12) are left out of every group."""
+    _qwen_stills_move_aside(args, dry_run=True)   # Qwen stills QS7
     story_md = _story_paths(args.story_id)["story_md"]
     if args.force_story or not os.path.exists(story_md):
         group_cmd = list(cmd)
@@ -4307,6 +4601,28 @@ def _print_shots_seed_plan(args):
         print("Panels: Phase 2 would stop: %s" % error)
         return
     print("Panels to edit: %s; reused: %s"
+          % (_panel_list(plan["todo"]) or "none", _panel_list(plan["reuse"]) or "none"))
+
+
+def _print_qwen_stills_plan(args):
+    """Phase 2's dry-run lines with --qwen-stills-model (Qwen stills spec 2.5.7). Reads; never writes."""
+    qe = _qwen_edit()
+    paths = _story_paths(args.story_id)
+    model_id, loras = args.qwen_stills["qwen_model"], args.qwen_stills["loras"]
+    print("Would render every panel's still with %s at %s, seed %d, in one Qwen child: text to image with no "
+          "reference picture, each panel from its own Image: text (and the Style: text) in story.md, screened with "
+          "content safety (skill %s), written to %s and recorded in %s. Z-Image and its stills LoRAs are not used. "
+          "A blocked or failed panel stops the run after the batch; a rerun reuses every recorded still."
+          % (qe.generator_text(model_id, loras), "%dx%d" % _still_size(args), args.image_seed, QWEN_STILLS_SKILL,
+             os.path.join(paths["images_dir"], "panel_NN.png"), _qwen_stills_paths(paths["story_dir"])["record"]))
+    if args.force_story or not os.path.exists(paths["story_md"]):
+        print("Panels: decided at Phase 2, from story.md after Phase 1")
+        return
+    error, plan = _qwen_stills_plan(args, qe)
+    if error is not None:
+        print("Panels: Phase 2 would stop: %s" % error)
+        return
+    print("Panels to render: %s; reused: %s"
           % (_panel_list(plan["todo"]) or "none", _panel_list(plan["reuse"]) or "none"))
 
 
@@ -4556,6 +4872,10 @@ def _print_dry_run_plan(args):
         else:
             _print_shots_seed_plan(args)
         print()
+    elif getattr(args, "shots", False) and getattr(args, "qwen_stills", None):
+        print("--- Phase 2: stills ---")
+        _print_qwen_stills_plan(args)
+        print()
     elif args.no_stills:
         print("--- Phase 2: stills --- SKIPPED (--no-stills: no anchor stills are generated)")
         print()
@@ -4753,6 +5073,9 @@ def main(argv=None):
     if rc:
         return rc
     rc = _resolve_cast_refs(args)
+    if rc:
+        return rc
+    rc = _resolve_qwen_stills(args)
     if rc:
         return rc
     rc = _resolve_seed_context(args)

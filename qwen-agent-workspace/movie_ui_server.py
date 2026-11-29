@@ -788,6 +788,13 @@ def _fields_body(body):
             raise ApiError(400, "%s takes at most %d reference images per edit (the seed and %d extra references); "
                                 "this request has %d extra references"
                            % (entry["label"], entry["max_references"], entry["max_references"] - 1, len(extras)))
+    if fields["qwen_stills_model"] is not None:
+        # Qwen stills spec 2.9: a named registry selection is checked and stored cleaned (400 otherwise).
+        model_id, loras, error = seedgen.qwen_selection(fields["qwen_stills_model"], fields["qwen_stills_loras"],
+                                                        "qwen_stills_model", "qwen_stills_loras")
+        if error is not None:
+            raise ApiError(400, error)
+        fields["qwen_stills_model"], fields["qwen_stills_loras"] = model_id, loras
     return fields
 
 
@@ -871,6 +878,10 @@ def _h_job_create(self, groups, query, body):
     if (fields["action"] in ("movie", "redo") and fields["seed_upload"]
             and fields["seed_edit_model"] not in (None, "as-is")):
         text = edit_availability(fields["ws"], fields["seed_edit_model"], fields["seed_edit_loras"])
+        if text is not None:
+            raise ApiError(409, text)
+    if fields["action"] in ("movie", "redo") and fields["qwen_stills_model"] is not None:
+        text = edit_availability(fields["ws"], fields["qwen_stills_model"], fields["qwen_stills_loras"])
         if text is not None:
             raise ApiError(409, text)
     job_id = create_compose_job(self.server, fields,
