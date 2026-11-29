@@ -603,7 +603,20 @@ def test_qet23_the_optional_edit_key(lib_dir):
     for bad, text in _bad_edits():
         assert _raises(character_lib.validate_character, dict(data, edit=bad)) == "edit: " + text, bad
     descriptor = dict(data, source={"type": "descriptor"})
-    assert _raises(character_lib.validate_character, descriptor) == (
-        "edit: only a seed-image character records an edit model")
+    character_lib.validate_character(descriptor, name="kyra")
+    del descriptor["edit"]
+    character_lib.validate_character(descriptor, name="kyra")
+
+
+# --- QCLT16 (Qwen engine for character and location creation, spec 2.6): a descriptor character's edit key ---
+
+def test_qclt16_a_descriptor_character_records_its_qwen_engine(lib_dir):
+    data = make_character(lib_dir, status="untrained")
+    descriptor = dict(data, source={"type": "descriptor"}, edit=copy.deepcopy(EDIT))
+    character_lib.validate_character(descriptor, name="kyra")
+    character_lib.write_character(descriptor)
+    assert character_lib.load_character("kyra")["edit"] == EDIT
+    for bad, text in _bad_edits():
+        assert _raises(character_lib.validate_character, dict(descriptor, edit=bad)) == "edit: " + text, bad
     del descriptor["edit"]
     character_lib.validate_character(descriptor, name="kyra")

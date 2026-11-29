@@ -12,7 +12,9 @@ set per process, and `create` must release the image model's memory before it re
 the vision server. Seed-image datasets are edits of the seed with the Qwen registry model of
 character.json's edit key (qwen_edit.run_jobs; the qwenedit child for qwen2511-bf16;
 docs/superpowers/specs/2026-11-03-qwen-edit-models-design.md); descriptor datasets are
-Z-Image text2img (zimage).
+Z-Image text2img (zimage), or, when character.json has an edit key (a descriptor character created
+with --qwen-model, a Qwen-Image-2.1 model), one Qwen text-to-image reference still char_01 and 23
+Qwen edits of it (docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md).
 
 The prompts, VARIANTS and the VLM helpers below are copied verbatim from the spike tool
 generated/charlora/tools/make_dataset_seed.py (spec 4.1). CHARACTER_MFLUX_TRAIN is test
@@ -909,6 +911,98 @@ def _dataset_plan(descriptor):
     return plan
 
 
+# Qwen descriptor datasets (docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md, 2.7): a
+# descriptor character whose character.json has an edit key gets its reference still char_01 from Qwen-Image-2.1
+# text-to-image (VARIANTS[0], the character seed, then up to 2 derived seeds) and char_02..char_24 as Qwen edits of
+# char_01 (edit_plan without n 1), scored against char_01.
+REFERENCE_ATTEMPTS = 3
+TEXT_SKILL = "character_qwen_text"      # content_safety's skill label of the reference still
+
+
+def reference_seed(seed, attempt):
+    """The seed of char_01 attempt `attempt` (1-based) on the Qwen descriptor path: the character seed first, then
+    derived from it (the location_dataset.topup_seed pattern), in 0..SEED_MAX."""
+    if attempt == 1:
+        return seed
+    digest = hashlib.sha256(("character-reference:%d:%d" % (seed, attempt)).encode("ascii"))
+    return int(digest.hexdigest()[:8], 16) & SEED_MAX
+
+
+def reference_prompt(descriptor):
+    """The text-to-image prompt of char_01: gen_prompt of VARIANTS[0] (a close-up facing the camera in a grey
+    studio), the descriptor dataset's still 1 prompt."""
+    shot, pose, setting = VARIANTS[0]
+    return gen_prompt(shot, pose, setting, descriptor)
+
+
+def _with_story_server_stopped(min_gib, work):
+    """Stop the story server, wait for min_gib available, run work(), and restore the server in a finally: detached
+    after an interrupt, else with --wait and a wait for the VLM. This was _build_dataset's inline block (engine spec
+    2.7.4); location_dataset._with_story_server_stopped is its copy."""
+    interrupted = False
+    rc = story_server("stop")
+    if rc != 0:
+        print("warning: story-server stop returned %d" % rc, file=sys.stderr)
+    try:
+        if not wait_for_avail(min_gib, AVAIL_WAIT_S):
+            raise DatasetError("timed out waiting for %d GiB available memory after stopping the "
+                               "story server" % min_gib)
+        work()
+    except (KeyboardInterrupt, EOFError):
+        interrupted = True
+        raise
+    finally:
+        if interrupted:
+            # Stopping (Ctrl-C, kill, movie-ui Cancel): restore detached and return at once, so
+            # the job exits inside the cancel grace and its kill sweep cannot reach the server.
+            restore_story_server()
+        else:
+            rc = restore_story_server(wait=True)
+            if rc != 0:
+                print("warning: story-server-restore %s --wait returned %d" % (VLM_SERVE_MODE, rc),
+                      file=sys.stderr)
+            if not wait_for_vlm(VLM_WAIT_S):
+                raise DatasetError("timed out waiting for the vision server to come back")
+
+
+def _qwen_reference(data, char_dir, stills_dir, json_path):
+    """Make char_01 of a Qwen descriptor dataset (engine spec 2.7.5): up to REFERENCE_ATTEMPTS Qwen text-to-image
+    jobs, each with the story server stopped, each kept only when its file exists (not blocked) and its VLM self-check
+    scores at least MIN_SCORE. Returns the attempt records; raises DatasetError after the last failure."""
+    edit_model, edit_loras = qwen_edit.selection_of(data["edit"])
+    floor = qwen_edit.memory_floor(edit_model)
+    png = os.path.join(stills_dir, "char_01.png")
+    prompt = reference_prompt(data["descriptor"])
+    attempts = []
+    for attempt in range(1, REFERENCE_ATTEMPTS + 1):
+        seed = reference_seed(data["seed"], attempt)
+        step = "reference" if attempt == 1 else "reference-%d" % attempt
+        spec = {"jobs": [{"prompt": prompt, "output_path": png, "seed": seed, "width": WIDTH, "height": HEIGHT}],
+                "edit": {"qwen_model": edit_model, "loras": edit_loras}, "skill": TEXT_SKILL}
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(png)                       # a blocked job writes no file; the old one must not be scored
+        print("=== reference: char_01 attempt %d of %d (Qwen text-to-image, seed %d) ==="
+              % (attempt, REFERENCE_ATTEMPTS, seed), flush=True)
+        _with_story_server_stopped(floor, lambda: run_text_child(spec, char_dir, step))
+        if os.path.isfile(png):
+            check, unparseable = score_still(png, png)
+            score = check["identity_score"]
+            reason = None if score >= character_lib.MIN_SCORE else (unparseable or "score %d" % score)
+        else:
+            score, reason = None, "blocked by the content screen"
+        attempts.append({"attempt": attempt, "seed": seed, "identity_score": score, "kept": reason is None,
+                         "reason": reason})
+        if reason is None:
+            print("reference char_01 attempt %d of %d: kept (score %d)" % (attempt, REFERENCE_ATTEMPTS, score))
+            return attempts
+        print("reference char_01 attempt %d of %d: dropped (%s)" % (attempt, REFERENCE_ATTEMPTS, reason))
+    raise DatasetError("the reference still char_01 failed all %d Qwen attempts (%s); edit the descriptor in %s and "
+                       "run bin/character create %s --regenerate (add --new-seed for new seeds)"
+                       % (REFERENCE_ATTEMPTS,
+                          "; ".join("attempt %d: %s" % (a["attempt"], a["reason"]) for a in attempts),
+                          json_path, data["name"]))
+
+
 def build_dataset(data, face_height, review=False):
     """Generate, score, caption and wrap the dataset for character.json data; write
     dataset/manifest.json, dataset/contact_sheet.jpg and the updated character.json. With
@@ -928,13 +1022,14 @@ def build_dataset(data, face_height, review=False):
         return 1
 
 
-def _generate_edits(data, plan, char_dir, stills_dir, review):
-    """Edit the seed into every plan entry in a qwenedit child; with review, edit the
-    EDIT_PREVIEW entries first, write dataset/preview_sheet.jpg and wait for Enter."""
+def _generate_edits(data, plan, char_dir, stills_dir, review, source):
+    """Edit source (seed.png, or char_01 on the Qwen descriptor path) into every plan entry in a qwenedit
+    child; with review, edit the EDIT_PREVIEW entries first, write dataset/preview_sheet.jpg and wait for
+    Enter."""
     edit_model, edit_loras = qwen_edit.selection_of(data["edit"])
 
     def spec_for(entries):
-        return {"image": os.path.join(char_dir, "seed.png"), "model": EDIT_MODEL,
+        return {"image": source, "model": EDIT_MODEL,
                 "lora_repo": EDIT_LORA_REPO, "lora_file": EDIT_LORA_FILE, "steps": EDIT_STEPS,
                 "true_cfg": EDIT_TRUE_CFG, "edit": {"qwen_model": edit_model, "loras": edit_loras},
                 "jobs": [{"prompt": e["prompt"],
@@ -967,6 +1062,7 @@ def _build_dataset(data, face_height, review=False):
     captions_dir = os.path.join(dataset_dir, "captions")
     videos_dir = os.path.join(dataset_dir, "videos")
     seed_mode = data["source"]["type"] == "seed_image"
+    qwen_text = not seed_mode and "edit" in data       # engine spec 2.7.8
     if seed_mode:
         box = None
         face_json = os.path.join(char_dir, "seed_face.json")
@@ -976,6 +1072,8 @@ def _build_dataset(data, face_height, review=False):
         with Image.open(os.path.join(char_dir, "seed.png")) as img:
             seed_still(img, box).save(os.path.join(stills_dir, "char_00.png"))
         plan = edit_plan()
+    elif qwen_text:
+        plan = [entry for entry in edit_plan() if entry["n"] != 1]
     else:
         plan = _dataset_plan(data["descriptor"])
         jobs = []
@@ -992,34 +1090,20 @@ def _build_dataset(data, face_height, review=False):
         spec = {"jobs": jobs, "loras": None}
 
     print("=== generate ===")
-    interrupted = False
-    rc = story_server("stop")
-    if rc != 0:
-        print("warning: story-server stop returned %d" % rc, file=sys.stderr)
-    try:
-        min_gib = qwen_edit.memory_floor(data["edit"]["qwen_model"]["id"]) if seed_mode else GENERATE_MIN_AVAIL_GIB
-        if not wait_for_avail(min_gib, AVAIL_WAIT_S):
-            raise DatasetError("timed out waiting for %d GiB available memory after stopping the "
-                               "story server" % min_gib)
-        if seed_mode:
-            _generate_edits(data, plan, char_dir, stills_dir, review)
+    reference_attempts = None
+    if qwen_text:
+        reference_attempts = _qwen_reference(data, char_dir, stills_dir, json_path)
+
+    def work():
+        if qwen_text:
+            _generate_edits(data, plan, char_dir, stills_dir, False, os.path.join(stills_dir, "char_01.png"))
+        elif seed_mode:
+            _generate_edits(data, plan, char_dir, stills_dir, review, os.path.join(char_dir, "seed.png"))
         else:
             run_zimage_child(spec, char_dir, "generate")
-    except (KeyboardInterrupt, EOFError):
-        interrupted = True
-        raise
-    finally:
-        if interrupted:
-            # Stopping (Ctrl-C, kill, movie-ui Cancel): restore detached and return at once, so
-            # the job exits inside the cancel grace and its kill sweep cannot reach the server.
-            restore_story_server()
-        else:
-            rc = restore_story_server(wait=True)
-            if rc != 0:
-                print("warning: story-server-restore %s --wait returned %d" % (VLM_SERVE_MODE, rc),
-                      file=sys.stderr)
-            if not wait_for_vlm(VLM_WAIT_S):
-                raise DatasetError("timed out waiting for the vision server to come back")
+
+    _with_story_server_stopped(qwen_edit.memory_floor(data["edit"]["qwen_model"]["id"]) if seed_mode or qwen_text
+                               else GENERATE_MIN_AVAIL_GIB, work)
 
     ref_n = 0 if seed_mode else 1
     ref_png = os.path.join(stills_dir, "char_%02d.png" % ref_n)
@@ -1030,7 +1114,9 @@ def _build_dataset(data, face_height, review=False):
 
     print("=== score ===")
     gen_prompts = {entry["n"]: entry["prompt"] for entry in plan}
-    score_ns = ([0] if seed_mode else []) + sorted(entry["n"] for entry in plan)
+    if qwen_text:
+        gen_prompts[1] = reference_prompt(data["descriptor"])
+    score_ns = ([0] if seed_mode else [1] if qwen_text else []) + sorted(entry["n"] for entry in plan)
     items = []
     for n in score_ns:
         png = os.path.join(stills_dir, "char_%02d.png" % n)
@@ -1067,9 +1153,11 @@ def _build_dataset(data, face_height, review=False):
                 "seed": data["seed"], "min_score": character_lib.MIN_SCORE,
                 "reference": "char_%02d" % ref_n, "face_height": face_height,
                 "generator": (qwen_edit.generator_text(*qwen_edit.selection_of(data["edit"]))
-                              if seed_mode else "Z-Image")}
-    if seed_mode:
+                              if seed_mode or qwen_text else "Z-Image")}
+    if seed_mode or qwen_text:
         manifest["edit"] = data["edit"]
+    if qwen_text:
+        manifest["reference_attempts"] = reference_attempts
     manifest["items"] = items
     with open(os.path.join(dataset_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
@@ -1129,7 +1217,11 @@ def _face_problem(fh):
 
 
 SEED_MAX = 2147483647
-SEED_ONLY = "--qwen-model and --lora apply only to seed-image characters"
+ENGINE_KEPT = ("--qwen-model and --lora apply only to seed-image characters and to descriptor characters created "
+               "with --qwen-model; %s was drawn by Z-Image, and --regenerate keeps the image engine a character was "
+               "created with")
+TWO_SOURCE_QWEN = ("CHARACTER_TWO_SOURCE is set, but the two-source dataset is Z-Image only and cannot use the Qwen "
+                   "engine; unset CHARACTER_TWO_SOURCE, or create the character without --qwen-model")
 
 
 def create(args):
@@ -1163,8 +1255,9 @@ def create(args):
             return _error("character %s is trained; regenerating its dataset would orphan its "
                           "LoRAs. Create a new character instead" % name)
         seed_mode = data["source"]["type"] == "seed_image"
-        if not seed_mode and qwen_args != (None, None):
-            return _error(SEED_ONLY)
+        qwen_text = not seed_mode and "edit" in data
+        if not seed_mode and not qwen_text and qwen_args != (None, None):
+            return _error(ENGINE_KEPT % name)
         old_seed = data["seed"]
         if args.new_seed:
             new_seed = 0 if old_seed >= SEED_MAX else old_seed + 1
@@ -1228,14 +1321,19 @@ def create(args):
                 return _error("trigger %s must not be a word of the phrase or the class noun"
                               % args.trigger)
         seed_mode = seed_path is not None
-        if not seed_mode and qwen_args != (None, None):
-            return _error(SEED_ONLY)
+        qwen_text = not seed_mode and qwen_args != (None, None)
 
-    if seed_mode:
+    if seed_mode or qwen_text:
         try:
             edit_model, edit_loras = qwen_edit.cli_selection(*qwen_args)
         except qwen_edit.SelectionError as e:
             return _error(str(e))
+    if qwen_text:
+        problem = qwen_edit.text_to_image_problem(edit_model)
+        if problem:
+            return _error(problem)
+        if two_source_enabled():
+            return _error(TWO_SOURCE_QWEN)
     review = seed_mode and not getattr(args, "no_review", False)
     if review and not sys.stdin.isatty():
         return _error("the seed-image preview review needs an interactive terminal; run this "
@@ -1246,7 +1344,7 @@ def create(args):
             return _error("the seed-image editor is not downloaded: %s; download it with: %s"
                           % (", ".join(missing),
                              "; ".join("hf download %s" % m for m in missing)))
-    elif seed_mode:
+    elif seed_mode or qwen_text:
         problem = edit_selection_problem(edit_model, edit_loras)
         if problem:
             return _error(problem)
@@ -1272,7 +1370,7 @@ def create(args):
             # Persisted only now: the lock is held and every preflight passed, so a refused
             # run never burns a seed and a concurrent job's character.json is never rewritten.
             changed = new_seed != old_seed
-            if seed_mode:
+            if seed_mode or qwen_text:
                 new_edit = qwen_edit.settings(edit_model, edit_loras)
                 changed = changed or data.get("edit") != new_edit
                 data["edit"] = new_edit
@@ -1286,6 +1384,8 @@ def create(args):
                   else "seed: %d (unchanged)" % old_seed)
             if seed_mode:
                 print("edit model: %s" % qwen_edit.generator_text(edit_model, edit_loras))
+            elif qwen_text:
+                print("image engine: %s" % qwen_edit.generator_text(edit_model, edit_loras))
             return _regenerate(data, review)
 
         fh = raw = cls_vlm = box = None
@@ -1335,11 +1435,13 @@ def create(args):
                 "strength": None, "status": "dataset", "created_at": character_lib.utc_now(),
                 "dataset": None, "loras": {"video": None, "stills": None},
                 "stills_skip_reason": None}
-        if seed_path is not None:
+        if seed_path is not None or qwen_text:
             data["edit"] = qwen_edit.settings(edit_model, edit_loras)
         character_lib.write_character(data)
         if seed_path is not None:
             print("edit model: %s" % qwen_edit.generator_text(edit_model, edit_loras))
+        elif qwen_text:
+            print("image engine: %s" % qwen_edit.generator_text(edit_model, edit_loras))
         return build_dataset(data, fh, review)
 
 
@@ -1889,6 +1991,28 @@ def _run_registry_edit(spec, edit, char_dir, step):
         raise error
     return {"jobs": [{"output_path": r["output_path"], "status": r["status"], "seconds": r["seconds"]}
                      for r in results]}
+
+
+def run_text_child(spec, char_dir, step):
+    """The Qwen text-to-image jobs of spec (engine spec 2.7.3; no reference image) through qwen_edit.run_text_jobs,
+    logged to logs/<stamp>-<step>.log and screened as spec["skill"]; returns run_edit_child's report shape. A failure
+    or an unavailable selection raises DatasetError."""
+    log = step_log_path(char_dir, step)
+    edit = spec["edit"]
+    print("Running: %s text-to-image of %d stills; log: %s"
+          % (qwen_edit.label(edit["qwen_model"]), len(spec["jobs"]), log))
+    sys.stdout.flush()
+    try:
+        report, failure = qwen_edit.run_text_jobs(edit["qwen_model"], edit["loras"], spec["jobs"],
+                                                  spec["jobs"][0]["width"], spec["jobs"][0]["height"], spec["skill"],
+                                                  log)
+    except qwen_edit.Unavailable as e:
+        raise DatasetError(str(e))
+    if failure is not None:
+        error = DatasetError("%s; log: %s" % (failure, log))
+        error.log_path = log
+        raise error
+    return report
 
 
 def exit_with_parent(poll_s=2.0):
