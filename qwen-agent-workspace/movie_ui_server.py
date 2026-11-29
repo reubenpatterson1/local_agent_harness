@@ -102,6 +102,8 @@ ROUTES = [
     ("POST", r"/api/actions/preview", "h_action_preview", "/api/actions/preview"),
     ("GET", r"/api/actions/" + _ACTION, "h_action", "/api/actions/roundhouse-kick"),
     ("POST", r"/api/actions/" + _ACTION + r"/train", "h_action_train", "/api/actions/roundhouse-kick/train"),
+    ("POST", r"/api/actions/" + _ACTION + r"/register", "h_action_register",
+     "/api/actions/roundhouse-kick/register"),
     ("POST", r"/api/uploads", "h_upload", "/api/uploads"),
     ("POST", r"/api/seeds/runs", "h_seed_run_create", "/api/seeds/runs"),
     ("GET", r"/api/seeds/runs", "h_seed_runs", "/api/seeds/runs"),
@@ -2490,11 +2492,82 @@ def _h_action_train(self, groups, query, body):
     return create_action_job(self.server, "action-train", real, {"ws": real, "name": groups[0]})
 
 
+# Register in catalog (POST /api/actions/<name>/register): the strength range lora-catalog add gives
+# an entry when --strength-range is not passed (bin/lora-catalog), the range the catalog's other
+# LoRAs have and the story planner holds a pick to. It is not the action record's own
+# strength_range (default [0.4, 1.0]), which bounds ltx-movie --action NAME:STRENGTH.
+ACTION_CATALOG_STRENGTH_RANGE = (0.5, 1.0)
+
+
+def action_catalog_argv(data, name):
+    """The lora-catalog add argv that registers trained action name as the motion catalog entry
+    action-<name>, built from its bin/action show record data only. ApiError 409 when the action is
+    not trained or has no LoRA path, 502 when a record value cannot be an argument."""
+    if data.get("status") != "trained":
+        raise ApiError(409, "action %s is not trained" % name)
+    lora = data.get("lora")
+    if not (isinstance(lora, dict) and lora.get("path")):
+        raise ApiError(409, "action %s has no LoRA path" % name)
+    trigger, descriptor, strength = data.get("trigger"), data.get("descriptor"), data.get("default_strength")
+    path, base_model, rank, alpha = lora.get("path"), lora.get("base_model"), lora.get("rank"), lora.get("alpha")
+
+    def text(value):
+        return isinstance(value, str) and value.strip() != "" and lib._argv_safe(value) and not value.startswith("-")
+
+    def count(value):
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+    for field, ok in (("name", data.get("name") == name),
+                      ("trigger", isinstance(trigger, str) and ACTION_TRIGGER_RE.fullmatch(trigger) is not None),
+                      ("descriptor", text(descriptor) and "\n" not in descriptor),
+                      ("default_strength", isinstance(strength, (int, float)) and not isinstance(strength, bool)
+                       and 0 < strength <= 2),
+                      ("lora.path", text(path) and os.path.isabs(path)),
+                      ("lora.base_model", text(base_model)),
+                      ("lora.rank", count(rank)),
+                      ("lora.alpha", count(alpha))):
+        if not ok:
+            raise ApiError(502, "action %s has a malformed record: %s" % (name, field))
+    lo, hi = ACTION_CATALOG_STRENGTH_RANGE
+    return ["add", path, "--id", "action-" + name, "--kind", "motion", "--target", "video",
+            "--base-model", base_model, "--trigger", trigger, "--description", descriptor,
+            "--use-when", "cast with ltx-movie --action %s" % name,
+            "--default-strength", repr(float(strength)),
+            "--strength-range", "%s,%s" % (repr(float(lo)), repr(float(hi))),
+            "--rank", str(rank), "--alpha", str(alpha), "--scope", "beat"]
+
+
+def _h_action_register(self, groups, query, body):
+    """Registers trained action groups[0] in the LoRA catalog as action-<name>. Only ws comes from
+    the request; every lora-catalog add value comes from the bin/action show record."""
+    real, name = self.ws(body.get("ws")), groups[0]
+    run = tool_result("action", lib.run_light(lib.tool_argv(real, "action", "show", name), real))
+    try:
+        data = json.loads(run["stdout"])
+    except ValueError:
+        raise ApiError(502, "action printed unparsable output", run=run)
+    if not isinstance(data, dict):
+        raise ApiError(502, "action printed unparsable output", run=run)
+    args = action_catalog_argv(data, name)
+    entry_id = "action-" + name
+    listed = tool_result("lora-catalog", lib.run_light(lib.tool_argv(real, "lora-catalog", "list", "--json"), real))
+    try:
+        entries = json.loads(listed["stdout"])["entries"]
+        if not isinstance(entries, list):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ApiError(502, "lora-catalog printed unparsable output", run=listed)
+    if any(isinstance(e, dict) and e.get("id") == entry_id for e in entries):
+        raise ApiError(409, "already in the catalog as %s" % entry_id)
+    return 200, {"run": _lora_action(real, args, timeout=lib.VERIFY_TIMEOUT)}
+
+
 MovieUIHandler.h_actions = _h_actions
 MovieUIHandler.h_action = _h_action
 MovieUIHandler.h_action_create = _h_action_create
 MovieUIHandler.h_action_preview = _h_action_preview
 MovieUIHandler.h_action_train = _h_action_train
+MovieUIHandler.h_action_register = _h_action_register
 
 
 # ---------------------------------------------------------------------------
