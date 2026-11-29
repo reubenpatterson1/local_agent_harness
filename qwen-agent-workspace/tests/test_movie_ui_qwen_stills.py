@@ -414,3 +414,17 @@ def test_qs_review_focus_5_batch_forks_of_a_qwen_stills_story(monkeypatch, tmp_p
         "nothing to render")
     assert sse.movie._phase2_qwen_stills(lqs._qs_args(tmp, story_id="s1-b1-v2")) == 0
     assert sse._jobs(fake) == [[1, 2, 3], [1, 2, 3]]
+
+
+# --- Review Focus 6: a Qwen stills fork takes the variant's own critic whatever the key order ------------------
+
+def test_qs_review_focus_6_the_variants_critic_does_not_depend_on_key_order(v1_env):
+    orig = mt.fields(WS, mode="shots", seed_upload=uss.UP, seed_edit_model="qwen21-q4", critic=True)
+    settings = {"critic": True, "seed_upload": None, "qwen_stills_model": "qwen21-q4"}
+
+    def fork_of(s):
+        return batch.merge(orig, {"settings": s, "prompt": {}}, "s1", None, WS)[1]
+
+    fork = fork_of(settings)
+    assert fork == fork_of(dict(reversed(list(settings.items()))))
+    assert fork["critic"] is True

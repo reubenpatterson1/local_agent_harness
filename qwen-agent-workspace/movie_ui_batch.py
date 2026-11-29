@@ -237,8 +237,11 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
     # whatever the order of the variant's keys.
     if fork["mode"] != "shots" or fork["seed_upload"] is not None:
         fork["qwen_stills_model"] = fork["qwen_stills_loras"] = None
-    elif fork["qwen_stills_model"] is not None and orig["seed_upload"] is None:
-        fork["critic"] = json.loads(json.dumps(variant["settings"].get("critic", orig["critic"])))
+    elif fork["qwen_stills_model"] is not None:
+        if "critic" in variant["settings"]:
+            fork["critic"] = json.loads(json.dumps(variant["settings"]["critic"]))    # the variant's own critic, any key order
+        elif orig["seed_upload"] is None:
+            fork["critic"] = json.loads(json.dumps(orig["critic"]))
     fork["narrative"], warnings = edit_prompt(orig["narrative"], variant["prompt"], story_id)
     return orig, fork, warnings
 
