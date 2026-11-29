@@ -955,6 +955,7 @@ DEFAULT_FIELDS = {
     "width": None, "height": None, "seed_upload": None, "seed_edit_model": None, "seed_edit_loras": None,
     "extra_refs": [],
     "critic": False,
+    "seed_outpaint": False,
     "mode": "chained",
     "model": DEFAULT_MODEL, "gemma": DEFAULT_GEMMA,
     "story_model": None,
@@ -981,9 +982,11 @@ FIELD_FLAGS = (
     ("story_legacy", ("--story-legacy",)), ("judge", ("--judge",)), ("no_low_ram", ("--no-low-ram",)),
     ("panel_timeout", ("--panel-timeout",)), ("overwrite_movie", ("--force",)),
     ("regenerate", ("--force-story",)), ("redo", ("--redo",)), ("story_only", ("--story-only",)),
-    ("no_review", ("--no-review",)), ("critic", ("--critic",)), ("extra_refs", ("--extra-ref",)),
+    ("no_review", ("--no-review",)), ("seed_outpaint", ("--seed-outpaint",)), ("critic", ("--critic",)),
+    ("extra_refs", ("--extra-ref",)),
     ("seed_edit", ("--seed-edit-model", "--seed-edit-lora")),
 )
+OUTPAINT_SIZE = (1024, 576)   # bin/ltx-movie SEED_OUTPAINT_SIZE (seed outpaint spec 2.6)
 
 
 def compose_fields(body):
@@ -1053,6 +1056,8 @@ def build_argv(fields, ws_real, state, py=sys.executable):
             argv += ["--extra-ref", extra_ref_arg(state, item)]
         if fields.get("critic") is True:
             argv.append("--critic")   # image critic spec 2.10
+        if fields.get("seed_outpaint") is True:
+            argv.append("--seed-outpaint")   # seed outpaint spec 2.6
     elif fields["width"] is not None and fields["height"] is not None:
         argv += ["--video-width", str(fields["width"]), "--video-height", str(fields["height"])]
     for key, flag in (("model", "--model"), ("gemma", "--gemma"), ("story_model", "--story-model")):
@@ -1172,6 +1177,16 @@ def _rule_critic(fields):
     if critic and not (fields.get("mode") == "shots" and fields.get("seed_upload") is not None
                        and fields.get("seed_edit_model") not in (None, "as-is")):
         return ["the image critic needs shots mode with a seed image and a Qwen seed edit model"]
+    return []
+
+
+def _rule_seed_outpaint(fields):
+    """V1 rule 12g (seed outpaint spec 2.6): seed_outpaint is a bool, and true only with a seed image."""
+    value = fields.get("seed_outpaint", False)
+    if not isinstance(value, bool):
+        return ["seed outpaint must be true or false"]
+    if value and fields.get("seed_upload") is None:
+        return ["the seed outpaint needs a seed image"]
     return []
 
 
@@ -1629,7 +1644,11 @@ def validate_fields(fields, ws_real, state):
         errors.append("frames must satisfy (n-1)%8==0 and n>=9")
     seed, width, height = fields.get("seed_upload"), fields.get("width"), fields.get("height")   # 7
     if seed is not None and (width is not None or height is not None):
-        errors.append("give a seed image or a resolution, not both")
+        if fields.get("seed_outpaint") is not True:
+            errors.append("give a seed image or a resolution, not both")
+        elif (width, height) != OUTPAINT_SIZE:
+            errors.append("the seed outpaint renders at 1024x576: leave the resolution empty or set it to "
+                          "1024x576")
     if not ((width is None and height is None)
             or (_is_int(width) and _is_int(height) and width % 64 == 0 and height % 64 == 0
                 and width >= 64 and height >= 64)):
@@ -1666,6 +1685,7 @@ def validate_fields(fields, ws_real, state):
     errors += _rule_seed_edit(fields)                                        # 12d
     errors += _rule_extra_refs(fields, state)                                # 12e
     errors += _rule_critic(fields)                                           # 12f
+    errors += _rule_seed_outpaint(fields)                                    # 12g
     errors += _rule_flags(fields)                                            # 13
     errors += _rule_action(fields)                                           # 14
     if fields.get("story_legacy") is True and (fields.get("judge") is True or fields.get("auto_lora") is False

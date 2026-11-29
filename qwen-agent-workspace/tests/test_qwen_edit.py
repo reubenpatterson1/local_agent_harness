@@ -404,4 +404,4 @@ def test_qet11_imports_and_the_new_files(tmp_path):
         "tests/test_movie_ui_qwen_edit.py", "tests/test_ltx_movie_shots_seed.py",
         "tests/test_movie_ui_shots_seed.py", "image_critic.py", "bin/image-critic", "tests/test_image_critic.py",
         "tests/test_movie_ui_critic.py", "seed_conform.py", "tests/test_seed_conform.py",
-        "tests/test_ltx_movie_seed_outpaint.py"]
+        "tests/test_ltx_movie_seed_outpaint.py", "tests/test_movie_ui_outpaint.py"]
