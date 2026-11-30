@@ -224,6 +224,15 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
             fork["seed_edit_model"] = fork["seed_edit_loras"] = None      # rule 12d: no edit without a seed
             fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
             fork["critic"] = False                                        # rule 12f: no critic without an edit
+    cast_changed = ("characters" in variant["settings"]
+                    and sorted(fork["characters"] or []) != sorted(orig["characters"] or []))
+    seed_dropped = (cast_changed and orig["seed_upload"] is not None
+                    and "seed_upload" not in variant["settings"])
+    if seed_dropped:
+        fork["seed_upload"] = None
+        fork["seed_edit_model"] = fork["seed_edit_loras"] = None          # rule 12d: no edit without a seed
+        fork["extra_refs"] = []                                           # rule 12e: no extras without an edit
+        fork["critic"] = False                                            # rule 12f: no critic without an edit
     if fork["seed_upload"] is None:
         fork["seed_outpaint"] = False       # rule 12g: no outpaint without a seed (after the loop: any key order)
     if fork["mode"] == "shots" and orig["mode"] != "shots" and fork["seed_edit_model"] == "as-is":
@@ -243,6 +252,17 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
         elif orig["seed_upload"] is None:
             fork["critic"] = json.loads(json.dumps(orig["critic"]))
     fork["narrative"], warnings = edit_prompt(orig["narrative"], variant["prompt"], story_id)
+    if seed_dropped:
+        warnings.append("Cast changed: the original's seed image was dropped; this fork is planned from the new "
+                        "cast, with no seed.")
+    if ("characters" not in variant["settings"] and fork["characters"]
+            and isinstance(orig["narrative"], str) and isinstance(fork["narrative"], str)):
+        gone = [n for n in fork["characters"]
+                if re.search(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", orig["narrative"], re.I)
+                and not re.search(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", fork["narrative"], re.I)]
+        if gone:
+            warnings.append("this fork keeps the original's cast (%s): its story is re-planned with them on screen; "
+                            "add a Cast setting to change the character" % ", ".join(gone))
     return orig, fork, warnings
 
 
