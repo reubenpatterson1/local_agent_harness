@@ -333,8 +333,7 @@ def test_qst6_zimage_loras_are_refused_or_noted(clean_env, capsys):
 
 def _qcg_args(*members):
     args = sse._parse("--shots", "--qwen-stills-model", "qwen21-q4")
-    if members is not None:
-        args.cast_members = list(members)
+    args.cast_members = list(members)
     return args
 
 
@@ -364,6 +363,16 @@ def test_qcg3_two_members_named_in_order(clean_env, capsys):
     assert movie._resolve_qwen_stills(_qcg_args(ann, bo)) == 0
     out = capsys.readouterr().out
     assert out.count(movie.QWEN_STILLS_CAST_WARNING % "ann, bo") == 1
+
+
+def test_qcg6_main_dry_run_prints_the_cast_warning(clean_env, monkeypatch, capsys):
+    import test_casting_pipeline as tcp
+    lib = os.path.join(clean_env["tmp"], "lib")
+    monkeypatch.setenv("CHARACTER_LIBRARY_DIR", lib)
+    tcp.make_character(lib)
+    assert movie.main(["two travellers", "--story-id", "qcg6", "--dry-run", "--no-review", "--shots",
+                       "--qwen-stills-model", "qwen21-q4", "--character", "kyra"]) == 0
+    assert movie.QWEN_STILLS_CAST_WARNING % "kyra" in capsys.readouterr().out
 
 
 # --- QST7: the Qwen LoRA path ------------------------------------------------------------------------------------

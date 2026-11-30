@@ -198,6 +198,13 @@ def edit_prompt(narrative, prompt, story_id):
     return text, warnings
 
 
+def _cast_key(value):
+    """A comparable key of a characters value: sorted reprs of a list, else the repr (a malformed value is for validate to refuse)."""
+    if not value:
+        return []
+    return sorted(map(repr, value)) if isinstance(value, list) else [repr(value)]
+
+
 def merge(last_fields, variant, story_id, fork_id, ws_real):
     """(orig, fork, warnings) of spec 2.2 (BF5)."""
     orig = original_fields(last_fields, story_id, ws_real)
@@ -225,7 +232,7 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
             fork["extra_refs"] = []                                       # rule 12e: no extras without an edit
             fork["critic"] = False                                        # rule 12f: no critic without an edit
     cast_changed = ("characters" in variant["settings"]
-                    and sorted(fork["characters"] or []) != sorted(orig["characters"] or []))
+                    and _cast_key(fork["characters"]) != _cast_key(orig["characters"]))
     seed_dropped = (cast_changed and orig["seed_upload"] is not None
                     and "seed_upload" not in variant["settings"])
     if seed_dropped:
@@ -254,7 +261,7 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
     fork["narrative"], warnings = edit_prompt(orig["narrative"], variant["prompt"], story_id)
     if seed_dropped:
         warnings.append("Cast changed: the original's seed image was dropped; this fork is planned from the new "
-                        "cast, with no seed.")
+                        "cast, with no seed, at the default resolution.")
     if ("characters" not in variant["settings"] and fork["characters"]
             and isinstance(orig["narrative"], str) and isinstance(fork["narrative"], str)):
         gone = [n for n in fork["characters"]
