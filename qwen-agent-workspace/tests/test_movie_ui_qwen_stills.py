@@ -220,6 +220,20 @@ def test_qst19_the_static_page():
         assert proc.returncode == 0, proc.stderr
 
 
+# --- QCG5: the cast note under the Qwen stills picker ------------------------------------------------------------
+
+def test_qcg5_ui_cast_note():
+    html, js = _page()
+    assert html.count('id="c-st-cast-note"') == 1
+    assert re.search(r'<p id="c-st-cast-note"[^>]*\bhidden\b[^>]*></p>', html)
+    for text in ("c-st-cast-note", "qwenStillsOn && stillsCast.length > 0"):
+        assert text in js, text
+    # the cast select sits inside #panel-compose, whose change listener runs updateComposeButtons
+    assert 'panel.addEventListener("change", function () { updateComposeButtons(); preview(); });' in _function(
+        js, "  function setupCompose() {")
+    assert html.index('id="panel-compose"') < html.index('id="c-characters"') < html.index('id="panel-seeds"')
+
+
 # --- QST20 (2.8.2 steps 3-5): the engine cell and the picker's family filter, in node ---------------------------
 
 def _engine_code():
