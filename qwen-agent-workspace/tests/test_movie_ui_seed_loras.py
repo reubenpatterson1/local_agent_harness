@@ -420,9 +420,9 @@ def test_cl_t34_batch_forks_are_unchanged():
     root = subprocess.run(["git", "-C", WS, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if root.returncode != 0:
         pytest.skip("not a git checkout")
-    if subprocess.run(["git", "-C", WS, "cat-file", "-e", "f13aa6bbcee5c9c67954db5fd01dba865f073898^{commit}"], capture_output=True).returncode:
-        pytest.skip("f13aa6bbcee5c9c67954db5fd01dba865f073898 is not in this checkout")
-    proc = subprocess.run(["git", "-C", WS, "diff", "--quiet", "f13aa6bbcee5c9c67954db5fd01dba865f073898", "--", "movie_ui_batch.py"],
+    if subprocess.run(["git", "-C", WS, "cat-file", "-e", "7f2a50a73e257acc9af3dea4584e718ebd6b13e1^{commit}"], capture_output=True).returncode:
+        pytest.skip("7f2a50a73e257acc9af3dea4584e718ebd6b13e1 is not in this checkout")
+    proc = subprocess.run(["git", "-C", WS, "diff", "--quiet", "7f2a50a73e257acc9af3dea4584e718ebd6b13e1", "--", "movie_ui_batch.py"],
                           capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
