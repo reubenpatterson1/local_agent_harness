@@ -520,3 +520,100 @@ def test_bt13_the_static_page():
         proc = subprocess.run([node, "--check", os.path.join(static, "app.js")], capture_output=True, text=True,
                               timeout=60)
         assert proc.returncode == 0, proc.stderr
+
+
+SEED_WARN = ("Cast changed: the original's seed image was dropped; this fork is planned from the new cast, "
+             "with no seed, at the default resolution.")
+RENAME_WARN = ("this fork keeps the original's cast (%s): its story is re-planned with them on screen; "
+               "add a Cast setting to change the character")
+
+
+def _bcg_seeded(**kw):
+    kw = dict(dict(mode="shots", seed_edit_model="qwen21-q4", critic=True, seed_outpaint=True,
+                   extra_refs=[{"upload_id": "b" * 64 + ".png", "caption": "the sword"}]), **kw)
+    return saved(characters=["alice"], seed_upload=SEED, narrative="Alice walks in.", **kw)
+
+
+def _bcg_seed_kept(fork):
+    assert fork["seed_edit_model"] == "qwen21-q4" and fork["critic"] is True and fork["seed_outpaint"] is True
+    assert fork["extra_refs"] == [{"upload_id": "b" * 64 + ".png", "caption": "the sword"}]
+
+
+def _bcg_seed_dropped(orig, fork, warnings):
+    assert fork["seed_upload"] is None and fork["seed_edit_model"] is None
+    assert fork["extra_refs"] == [] and fork["critic"] is False and fork["seed_outpaint"] is False
+    assert SEED_WARN in warnings
+
+
+def test_bcg1_cast_change_drops_the_seed():
+    orig, fork, warnings = batch.merge(_bcg_seeded(), variant({"characters": ["bob"]}),
+                                       "ronin-rescue", "ronin-rescue-b1-v1", WSR)
+    _bcg_seed_dropped(orig, fork, warnings)
+    assert fork["characters"] == ["bob"]
+    level, diff = batch.classify(orig, fork, "ronin-rescue", WSR, STATE, True)[:2]
+    assert "seed_upload" in [d["key"] for d in diff]
+    assert level == "replan"
+
+
+def test_bcg2_explicit_seed_is_kept():
+    fork, warnings = batch.merge(_bcg_seeded(), variant({"characters": ["bob"], "seed_upload": "other.png"}),
+                                 "ronin-rescue", "ronin-rescue-b1-v1", WSR)[1:]
+    assert fork["seed_upload"] == "other.png"
+    assert SEED_WARN not in warnings
+    assert fork["critic"] is True and fork["seed_edit_model"] == "qwen21-q4"
+
+
+def test_bcg3_same_cast_keeps_the_seed():
+    fork, warnings = batch.merge(_bcg_seeded(), variant({"characters": ["alice"]}),
+                                 "ronin-rescue", "ronin-rescue-b1-v1", WSR)[1:]
+    assert fork["seed_upload"] == SEED and SEED_WARN not in warnings
+    _bcg_seed_kept(fork)
+    orig = saved(characters=["alice", "bob"], seed_upload=SEED, narrative="Alice walks in.")
+    fork, warnings = batch.merge(orig, variant({"characters": ["bob", "alice"]}),
+                                 "ronin-rescue", "ronin-rescue-b1-v1", WSR)[1:]
+    assert fork["seed_upload"] == SEED and SEED_WARN not in warnings
+
+
+def test_bcg4_no_original_cast_still_drops_the_seed():
+    orig = saved(characters=[], seed_upload=SEED, narrative="Alice walks in.")
+    orig, fork, warnings = batch.merge(orig, variant({"characters": ["bob"]}),
+                                       "ronin-rescue", "ronin-rescue-b1-v1", WSR)
+    _bcg_seed_dropped(orig, fork, warnings)
+
+
+def test_bcg5_rename_without_cast_row_warns():
+    orig = saved(characters=["alice"], narrative="Alice walks in.")
+    fork, warnings = batch.merge(orig, variant(replace=[("Alice", "Bob")]),
+                                 "ronin-rescue", "ronin-rescue-b1-v1", WSR)[1:]
+    assert fork["characters"] == ["alice"]
+    assert RENAME_WARN % "alice" in warnings
+
+
+def test_bcg6_no_rename_warning_cases():
+    orig = saved(characters=["alice"], narrative="Alice walks in.")
+    warnings = batch.merge(orig, variant({"characters": ["bob"]}, replace=[("Alice", "Bob")]),
+                           "ronin-rescue", "ronin-rescue-b1-v1", WSR)[2]
+    assert RENAME_WARN % "alice" not in warnings and not any("keeps the original's cast" in w for w in warnings)
+    warnings = batch.merge(orig, variant(replace=[("walks", "runs")]),
+                           "ronin-rescue", "ronin-rescue-b1-v1", WSR)[2]
+    assert not any("keeps the original's cast" in w for w in warnings)
+    nocast = saved(characters=[], narrative="Alice walks in.")
+    warnings = batch.merge(nocast, variant(replace=[("Alice", "Bob")]),
+                           "ronin-rescue", "ronin-rescue-b1-v1", WSR)[2]
+    assert not any("keeps the original's cast" in w for w in warnings)
+
+
+def test_bcg7_seeded_rename_keeps_seed_and_warns():
+    fork, warnings = batch.merge(_bcg_seeded(), variant(replace=[("Alice", "Bob")]),
+                                 "ronin-rescue", "ronin-rescue-b1-v1", WSR)[1:]
+    assert fork["seed_upload"] == SEED and SEED_WARN not in warnings
+    _bcg_seed_kept(fork)
+    assert RENAME_WARN % "alice" in warnings
+
+
+def test_bcg8_malformed_cast_does_not_raise():
+    for bad in ([1, "a"], 5):
+        orig, fork, warnings = batch.merge(_bcg_seeded(), variant({"characters": bad}),
+                                           "ronin-rescue", "ronin-rescue-b1-v1", WSR)
+        assert fork["characters"] == bad and fork["seed_upload"] is None
+        assert SEED_WARN in warnings

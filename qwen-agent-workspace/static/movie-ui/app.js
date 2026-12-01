@@ -717,6 +717,9 @@
     STILLS_PICKER.update();
     show($("#c-st-qwen-box"), qwenStillsOn);
     show($("#c-st-critic-box"), qwenStillsOn && !(S.options && S.options.supported && S.options.supported.critic === false));
+    const stillsCast = Array.prototype.map.call($("#c-characters").selectedOptions, function (o) { return o.value; });
+    $("#c-st-cast-note").textContent = "The cast (" + stillsCast.join(", ") + ") has no stills LoRA, trigger word or reference picture on this engine: each character's look comes only from the identity sentence in every Image: line. Choose Z-Image to draw the cast with their stills LoRAs.";
+    show($("#c-st-cast-note"), qwenStillsOn && stillsCast.length > 0);
     const stillsReason = qwenStillsOn ? STILLS_PICKER.reason() : "";
     $("#c-st-reason").textContent = stillsReason;
     if (stillsReason) {

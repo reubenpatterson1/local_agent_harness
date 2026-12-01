@@ -329,6 +329,52 @@ def test_qst6_zimage_loras_are_refused_or_noted(clean_env, capsys):
     assert LORA_NOTE not in capsys.readouterr().out
 
 
+# --- QCG1-QCG3: the cast warning of --qwen-stills-model ------------------------------------------------------------
+
+def _qcg_args(*members):
+    args = sse._parse("--shots", "--qwen-stills-model", "qwen21-q4")
+    args.cast_members = list(members)
+    return args
+
+
+def test_qcg1_cast_gets_the_warning_once(clean_env, capsys):
+    member = types.SimpleNamespace(name="ann", stills_lora=None)
+    args = _qcg_args(member)
+    assert movie._resolve_qwen_stills(args) == 0
+    out = capsys.readouterr().out
+    assert out.count(movie.QWEN_STILLS_CAST_WARNING % "ann") == 1
+    assert args.qwen_stills == {"qwen_model": "qwen21-q4", "loras": []}
+
+
+def test_qcg2_no_cast_no_warning(clean_env, capsys):
+    args = sse._parse("--shots", "--qwen-stills-model", "qwen21-q4")
+    assert movie._resolve_qwen_stills(args) == 0
+    assert "Warning: --qwen-stills-model draws every panel" not in capsys.readouterr().out
+    assert args.qwen_stills == {"qwen_model": "qwen21-q4", "loras": []}
+    args = _qcg_args()
+    assert movie._resolve_qwen_stills(args) == 0
+    assert "Warning: --qwen-stills-model draws every panel" not in capsys.readouterr().out
+    assert args.qwen_stills == {"qwen_model": "qwen21-q4", "loras": []}
+
+
+def test_qcg3_two_members_named_in_order(clean_env, capsys):
+    ann = types.SimpleNamespace(name="ann", stills_lora=None)
+    bo = types.SimpleNamespace(name="bo", stills_lora="/l.safetensors")
+    assert movie._resolve_qwen_stills(_qcg_args(ann, bo)) == 0
+    out = capsys.readouterr().out
+    assert out.count(movie.QWEN_STILLS_CAST_WARNING % "ann, bo") == 1
+
+
+def test_qcg6_main_dry_run_prints_the_cast_warning(clean_env, monkeypatch, capsys):
+    import test_casting_pipeline as tcp
+    lib = os.path.join(clean_env["tmp"], "lib")
+    monkeypatch.setenv("CHARACTER_LIBRARY_DIR", lib)
+    tcp.make_character(lib)
+    assert movie.main(["two travellers", "--story-id", "qcg6", "--dry-run", "--no-review", "--shots",
+                       "--qwen-stills-model", "qwen21-q4", "--character", "kyra"]) == 0
+    assert movie.QWEN_STILLS_CAST_WARNING % "kyra" in capsys.readouterr().out
+
+
 # --- QST7: the Qwen LoRA path ------------------------------------------------------------------------------------
 
 def test_qst7_a_turbo_lora(clean_env, capsys):

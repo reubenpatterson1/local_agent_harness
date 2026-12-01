@@ -214,6 +214,10 @@ QWEN_STILLS_SKILL = "ltx_movie_qwen_stills"
 QWEN_STILLS_SCHEMA = "ltx-movie.qwen-stills.v1"
 QWEN_STILLS_LORA_NOTE = ("note: Z-Image stills LoRAs (character, location and catalog stills LoRAs) do not apply "
                          "to Qwen stills; every panel's still is made from its Image: text without them")
+QWEN_STILLS_CAST_WARNING = ("Warning: --qwen-stills-model draws every panel from its Image: text alone, so the look of "
+                            "the cast (%s) comes only from the identity sentence in each Image: line, with no stills "
+                            "LoRA, trigger word or reference picture; use the default Z-Image engine to draw the cast "
+                            "with their stills LoRAs")
 QWEN_STILLS_MOVE_WHY = "(a Qwen-Image-2.1 still; the Z-Image engine renders this panel again)"
 # Cast references (docs/superpowers/specs/2026-11-09-shots-multi-reference-stills-design.md, CR5), a test option: in
 # shots mode without a seed image, a panel whose Image: names two cast characters is one Qwen edit with both
@@ -1420,6 +1424,9 @@ def _resolve_qwen_stills(args):
         if problem is not None:
             print("Error: --qwen-stills-model %s: %s" % (model_id, problem), file=sys.stderr)
             return 2
+    members = getattr(args, "cast_members", None) or []
+    if members:
+        print(QWEN_STILLS_CAST_WARNING % ", ".join(m.name for m in members))
     args.qwen_stills = {"qwen_model": model_id, "loras": clean}
     return 0
 

@@ -119,6 +119,7 @@
       <div id="c-st-loras" class="se-loras"></div>
       <p id="c-st-qwen-note" class="muted"></p>
       <p id="c-st-note" class="muted">Text to image: each panel's still is made by Qwen-Image-2.1 from that panel's own Image: text (and the story's Style: text) alone, at twice the video size, with no reference picture. Z-Image is not used: stills LoRAs, and the stills LoRAs of characters and locations, do not apply; a character's look comes only from the description in every Image: line. Qwen-Image-2.1 is under the non-commercial Qwen Research License.</p>
+      <p id="c-st-cast-note" class="muted" hidden></p>
       <label id="c-st-critic-box" hidden><input id="c-st-critic" type="checkbox"> Image critic: the local VLM checks every panel's still for broken bodies (extra, missing or fused limbs, warped faces or hands) and renders the failures again with new seeds, up to 2 more times; the best attempt is kept, and flagged when none passes. Each round adds a VLM start.</label>
       <span id="c-st-reason" class="muted"></span>
     </div>
