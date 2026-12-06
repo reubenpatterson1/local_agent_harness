@@ -1074,6 +1074,8 @@ def build_argv(fields, ws_real, state, py=sys.executable):
                                     fields.get("qwen_stills_loras"))
             if fields.get("critic") is True:
                 argv.append("--critic")
+        elif not fields["seed_upload"] and fields.get("critic") is True:
+            argv.append("--critic")   # zimage critic spec 2.9: the Z-Image stills
     elif fields["mode"] == "no_stills":
         argv.append("--no-stills")
     for item in ordered(fields["video_loras"]):
@@ -1203,17 +1205,17 @@ def _rule_qwen_stills(fields):
 
 
 def _rule_critic(fields):
-    """V1 rule 12f (image critic spec 2.10, Qwen stills spec 2.7): critic is a bool, and true only on a shots run
-    whose stills are Qwen pictures."""
+    """V1 rule 12f (image critic spec 2.10, Qwen stills spec 2.7, zimage critic spec 2.9): critic is a
+    bool, and true only on a shots run whose stills are Qwen edits of a seed, or on a shots run without a seed (Qwen
+    or Z-Image stills)."""
     critic = fields.get("critic", False)
     if not isinstance(critic, bool):
         return ["critic must be true or false"]
-    if critic and not ((fields.get("mode") == "shots" and fields.get("seed_upload") is not None
-                        and fields.get("seed_edit_model") not in (None, "as-is"))
-                       or (fields.get("mode") == "shots" and fields.get("seed_upload") is None
-                           and fields.get("qwen_stills_model") is not None)):
+    if critic and not (fields.get("mode") == "shots"
+                       and (fields.get("seed_upload") is None
+                            or fields.get("seed_edit_model") not in (None, "as-is"))):
         return ["the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode "
-                "with a Qwen stills model"]
+                "without a seed image"]
     return []
 
 

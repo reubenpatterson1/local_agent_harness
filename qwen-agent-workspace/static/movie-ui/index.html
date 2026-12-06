@@ -123,6 +123,7 @@
       <label id="c-st-critic-box" hidden><input id="c-st-critic" type="checkbox"> Image critic: the local VLM checks every panel's still for broken bodies (extra, missing or fused limbs, warped faces or hands) and renders the failures again with new seeds, up to 2 more times; the best attempt is kept, and flagged when none passes. Each round adds a VLM start.</label>
       <span id="c-st-reason" class="muted"></span>
     </div>
+    <label id="c-zi-critic-box" hidden><input id="c-zi-critic" type="checkbox"> Image critic: the local VLM checks every panel's Z-Image still for broken bodies (extra, missing or fused limbs, warped faces or hands) and renders the failures again with new seeds, up to 2 more times; the best attempt is kept, and flagged when none passes. Each round adds a VLM start and a Z-Image load per stills group.</label>
     <label data-field="model">Video model <select id="c-model"></select></label>
     <span id="c-model-dl" class="row" hidden>
       <input id="c-model-dl-repo" type="text" size="34" placeholder="org/repo">

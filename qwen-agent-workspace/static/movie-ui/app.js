@@ -594,6 +594,7 @@
     out.qwen_stills_loras = qwenStills ? qwenStills.loras : null;
     out.critic = Boolean(seedEdit) && out.mode === "shots" && out.seed_edit_model !== "as-is" && S.composeEngine !== "zimage" && supported.critic !== false && $("#c-critic").checked;
     if (qwenStills) { out.critic = supported.critic !== false && $("#c-st-critic").checked; }   // Qwen stills spec 2.8
+    if (out.mode === "shots" && !out.seed_upload && !byFolder && !qwenStills) { out.critic = supported.critic !== false && $("#c-zi-critic").checked; }   // zimage critic spec 2.9
     out.seed_outpaint = composeOutpaintActive() && $("#c-seed-outpaint").checked;
     // Shots Z-Image engine spec ZE13: a seeded shots movie's Z-Image engine is sent as the seed as-is.
     if (seedEdit && out.mode === "shots" && S.composeEngine === "zimage") {
@@ -717,6 +718,9 @@
     STILLS_PICKER.update();
     show($("#c-st-qwen-box"), qwenStillsOn);
     show($("#c-st-critic-box"), qwenStillsOn && !(S.options && S.options.supported && S.options.supported.critic === false));
+    show($("#c-zi-critic-box"), mode === "shots" && engine === "zimage"
+      && !(($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked)
+      && !(S.options && S.options.supported && S.options.supported.critic === false));   // zimage critic spec 2.9
     const stillsCast = Array.prototype.map.call($("#c-characters").selectedOptions, function (o) { return o.value; });
     $("#c-st-cast-note").textContent = "The cast (" + stillsCast.join(", ") + ") has no stills LoRA, trigger word or reference picture on this engine: each character's look comes only from the identity sentence in every Image: line. Choose Z-Image to draw the cast with their stills LoRAs.";
     show($("#c-st-cast-note"), qwenStillsOn && stillsCast.length > 0);
@@ -1008,6 +1012,7 @@
     S.composeStillsEngine = f.mode === "shots" && !f.seed_upload && f.qwen_stills_model ? "qwen" : "zimage";   // Qwen stills spec 2.8
     if (f.qwen_stills_model) { STILLS_PICKER.select(f.qwen_stills_model, f.qwen_stills_loras || []); }
     $("#c-st-critic").checked = f.critic === true;
+    $("#c-zi-critic").checked = f.critic === true && f.mode === "shots" && !f.seed_upload && !f.qwen_stills_model;   // zimage critic spec 2.9
     S.extraRefs = (f.extra_refs || []).map(function (x) { return {upload_id: x.upload_id, caption: x.caption || ""}; });
     S.extraKey = "";
     $("#c-mode").value = f.mode || "chained";
