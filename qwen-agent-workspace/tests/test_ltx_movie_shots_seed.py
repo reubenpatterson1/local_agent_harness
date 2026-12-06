@@ -743,8 +743,7 @@ def test_sse_review_focus_4_a_block_and_a_failure_in_one_batch(clean_env, capsys
 
 # --- ICT17-ICT19 (image critic spec 2.9, 6.2): --critic in shots mode with a seed image ------------------------
 
-CRITIC_NEEDS = ("Error: --critic needs --shots with --seed-image and a Qwen --seed-edit-model ID, or --shots with "
-                "--qwen-stills-model ID: the image critic judges Qwen stills only\n")
+CRITIC_NEEDS = "Error: --critic needs --shots: the image critic judges the shots stills\n"
 
 
 def test_ict17_resolve_critic(clean_env, capsys, monkeypatch):
@@ -764,9 +763,7 @@ def test_ict17_resolve_critic(clean_env, capsys, monkeypatch):
              (args_of("--critic", seed_context={"mode": "still", "order": "seed-first"}),
               "Error: --critic cannot be combined with --seed-context: a redone still would change every later "
               "panel's context picture\n"),
-             (args_of("--critic", shots=False), CRITIC_NEEDS),
-             (args_of("--critic", seed_image=False), CRITIC_NEEDS),
-             (args_of("--critic", seed_edit=None), CRITIC_NEEDS)]
+             (args_of("--critic", shots=False), CRITIC_NEEDS)]
     for args, text in cases:
         assert movie._resolve_critic(args) == 2, text
         assert capsys.readouterr().err == text
@@ -776,6 +773,8 @@ def test_ict17_resolve_critic(clean_env, capsys, monkeypatch):
     args = args_of("--critic", "--critic-rounds", "3")
     assert movie._resolve_critic(args) == 0 and args.critic_rounds == 3
     assert movie._resolve_critic(args_of("--critic", "--critic-rounds", "0")) == 0
+    assert movie._resolve_critic(args_of("--critic", seed_image=False)) == 0
+    assert movie._resolve_critic(args_of("--critic", seed_edit=None)) == 0
     assert capsys.readouterr().err == ""
     monkeypatch.setattr(movie, "WS", tmp)
     assert movie._resolve_critic(args_of("--critic")) == 2
