@@ -132,10 +132,9 @@ def test_ls3_the_plan_prompt_lists_the_pinned_places(ws):
 
 
 def test_ls13_story_context_defaults(ws):
-    assert se.StoryContext._fields[-1] == "locations"
-    assert se.StoryContext._field_defaults == {"clip_seconds": None, "panels_target": None,
-                                               "length": None, "locations": (),
-                                               "narration": True}
+    assert se.StoryContext._fields[-2:] == ("locations", "allow_contact")
+    assert se.StoryContext._field_defaults == {"clip_seconds": None, "panels_target": None, "length": None,
+                                               "locations": (), "narration": True, "allow_contact": False}
     assert seu.make_ctx(se, ws).locations == ()
 
 

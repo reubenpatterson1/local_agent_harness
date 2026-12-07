@@ -265,6 +265,8 @@ def build_engine_cmd(story_id, plan, goal=None, story_model=None, story_context_
            "--story-id", story_id, "--panels", str(plan.get("panels_target") or plan["panels"])]
     if plan["mode"] == "shots":
         cmd.append("--shots")
+        if plan.get("allow_contact") is True:
+            cmd.append("--allow-contact")      # allow contact spec 3.5
     elif plan["mode"] == "no_stills":
         cmd.append("--no-stills")
     for entry in plan["cast"]:

@@ -587,6 +587,7 @@
       no_low_ram: $("#c-no-low-ram").checked, panel_timeout: numberOrNull("#c-panel-timeout"),
       overwrite_movie: $("#c-overwrite").checked, redo: []
     };
+    out.allow_contact = out.mode === "shots" && supported.allow_contact !== false && $("#c-allow-contact").checked;   // allow contact spec 3.7
     // Qwen stills spec 2.8: a shots movie without a seed sends the Qwen-Image-2.1 selection when that engine is chosen.
     const qwenStills = out.mode === "shots" && !out.seed_upload && !byFolder && S.composeStillsEngine === "qwen"
       && supported.qwen_stills === true ? STILLS_PICKER.selection() : null;
@@ -594,6 +595,7 @@
     out.qwen_stills_loras = qwenStills ? qwenStills.loras : null;
     out.critic = Boolean(seedEdit) && out.mode === "shots" && out.seed_edit_model !== "as-is" && S.composeEngine !== "zimage" && supported.critic !== false && $("#c-critic").checked;
     if (qwenStills) { out.critic = supported.critic !== false && $("#c-st-critic").checked; }   // Qwen stills spec 2.8
+    if (out.mode === "shots" && !out.seed_upload && !byFolder && !qwenStills) { out.critic = supported.critic !== false && $("#c-zi-critic").checked; }   // zimage critic spec 2.9
     out.seed_outpaint = composeOutpaintActive() && $("#c-seed-outpaint").checked;
     // Shots Z-Image engine spec ZE13: a seeded shots movie's Z-Image engine is sent as the seed as-is.
     if (seedEdit && out.mode === "shots" && S.composeEngine === "zimage") {
@@ -684,6 +686,7 @@
     gate($("#c-write-story"), $("#c-write-story-reason"), []);
     gate($("#c-smoke"), $("#c-smoke-reason"), ["render"]);
     show($("#c-check-seams-box"), mode === "chained");
+    show($("#c-allow-contact-box"), mode === "shots" && !(S.options && S.options.supported && S.options.supported.allow_contact === false));   // allow contact spec 3.7
     const engine = composeEngineUpdate(mode);
     COMPOSE_PICKER.update();
     const seedEditOn = composeSeedEditActive();
@@ -717,6 +720,9 @@
     STILLS_PICKER.update();
     show($("#c-st-qwen-box"), qwenStillsOn);
     show($("#c-st-critic-box"), qwenStillsOn && !(S.options && S.options.supported && S.options.supported.critic === false));
+    show($("#c-zi-critic-box"), mode === "shots" && engine === "zimage"
+      && !(($("#c-res-seed").checked && Boolean(S.seedUpload)) || $("#c-res-folder").checked)
+      && !(S.options && S.options.supported && S.options.supported.critic === false));   // zimage critic spec 2.9
     const stillsCast = Array.prototype.map.call($("#c-characters").selectedOptions, function (o) { return o.value; });
     $("#c-st-cast-note").textContent = "The cast (" + stillsCast.join(", ") + ") has no stills LoRA, trigger word or reference picture on this engine: each character's look comes only from the identity sentence in every Image: line. Choose Z-Image to draw the cast with their stills LoRAs.";
     show($("#c-st-cast-note"), qwenStillsOn && stillsCast.length > 0);
@@ -1008,6 +1014,7 @@
     S.composeStillsEngine = f.mode === "shots" && !f.seed_upload && f.qwen_stills_model ? "qwen" : "zimage";   // Qwen stills spec 2.8
     if (f.qwen_stills_model) { STILLS_PICKER.select(f.qwen_stills_model, f.qwen_stills_loras || []); }
     $("#c-st-critic").checked = f.critic === true;
+    $("#c-zi-critic").checked = f.critic === true && f.mode === "shots" && !f.seed_upload && !f.qwen_stills_model;   // zimage critic spec 2.9
     S.extraRefs = (f.extra_refs || []).map(function (x) { return {upload_id: x.upload_id, caption: x.caption || ""}; });
     S.extraKey = "";
     $("#c-mode").value = f.mode || "chained";
@@ -1040,6 +1047,7 @@
     $("#c-action-strength").value = actionStrength === null || actionStrength === undefined ? "" : actionStrength;
     $("#c-story-legacy").checked = Boolean(f.story_legacy);
     $("#c-judge").checked = Boolean(f.judge);
+    $("#c-allow-contact").checked = f.allow_contact === true;   // allow contact spec 3.7
     $("#c-no-low-ram").checked = Boolean(f.no_low_ram);
     $("#c-panel-timeout").value = fields && fields.panel_timeout ? fields.panel_timeout : "";
     $("#c-overwrite").checked = Boolean(f.overwrite_movie);
@@ -1362,13 +1370,13 @@
     ["Re-plan", [["size", "Size"], ["goal", "Goal"], ["seed_upload", "Seed image"], ["mode", "Mode"],
                  ["story_model", "Story model"], ["auto_lora", "Auto-pick catalog LoRAs"], ["narration", "Narration"],
                  ["characters", "Cast"], ["locations", "Locations"], ["story_legacy", "Legacy story engine"],
-                 ["judge", "Judge with Claude"]]]
+                 ["judge", "Judge with Claude"], ["allow_contact", "Allow contact"]]]
   ];
   // The Compose control each single-control setting copies (BF38).
   const BATCH_CONTROLS = {
     gemma: "#c-gemma", goal: "#c-goal", story_model: "#c-story-model", frames: "#c-frames", fps: "#c-fps",
     panel_timeout: "#c-panel-timeout", location_strength: "#c-location-strength", no_low_ram: "#c-no-low-ram",
-    auto_lora: "#c-auto-lora", story_legacy: "#c-story-legacy", judge: "#c-judge", mode: "#c-mode",
+    auto_lora: "#c-auto-lora", story_legacy: "#c-story-legacy", judge: "#c-judge", allow_contact: "#c-allow-contact", mode: "#c-mode",
     narration: "#c-narration", characters: "#c-characters", locations: "#c-locations"
   };
 
@@ -1533,7 +1541,7 @@
       node = cloneControl(BATCH_CONTROLS[key]);
       node.value = f[key] === null || f[key] === undefined ? "" : String(f[key]);
       read = function () { const out = {}; out[key] = nodeNumber(node); return out; };
-    } else if (["no_low_ram", "auto_lora", "story_legacy", "judge"].indexOf(key) >= 0) {
+    } else if (["no_low_ram", "auto_lora", "story_legacy", "judge", "allow_contact"].indexOf(key) >= 0) {
       node = cloneControl(BATCH_CONTROLS[key]);
       node.checked = key === "auto_lora" ? f.auto_lora !== false : Boolean(f[key]);
       read = function () { const out = {}; out[key] = node.checked; return out; };

@@ -225,6 +225,37 @@ SHOTS_REWRITE_TEMPLATE = (
     "the panel count stays the same. Copy every identity sentence and every setting sentence "
     "exactly as written, without shortening or rewording it.")
 
+# Allow contact spec 3.2: rules Three and Four of the shots cast block when --allow-contact lets any two characters
+# in a shot touch.
+SHOTS_CAST_RULE_THREE = (
+    "Three: any other person may appear in such a shot only far in the background, small in the frame, never "
+    "touching them and never within arm's reach of them; the sentence that mentions that person says \"far in the "
+    "background\", the Image: names no other person anywhere else -- not as someone a character looks at, and not "
+    "even in a possessive -- and the shot's Motion: names none of the other characters; when one of these "
+    "characters and another person act on each other at close range -- a grab, a blow, a shove -- show it by "
+    "cutting: first a shot of the other person performing the action, then a separate shot of this character's "
+    "reaction.")
+SHOTS_CAST_RULE_THREE_CONTACT = (
+    "Three: any other person in such a shot is far in the background, small in the frame -- the sentence that "
+    "mentions that person says \"far in the background\" -- unless the shot is one exchange of contact between one "
+    "of these characters and that person (a grab, a blow, a shove, a taken hand), in which case both are in frame "
+    "for the whole shot and the shot's Motion: names both of them; in every other shot the Image: names no other "
+    "person anywhere else -- not as someone a character looks at, and not even in a possessive -- and the shot's "
+    "Motion: names none of the other characters.")
+SHOTS_CAST_RULE_FOUR = ("Four: when two of these characters share a shot they never touch -- no taken hand, no "
+                        "hand-off, no grappling, embrace or overlap; show a hand-off or a taken hand as two shots, "
+                        "one of each character.")
+SHOTS_CAST_RULE_FOUR_CONTACT = (
+    "Four: two of these characters may share a shot and touch -- a blow that lands, a block, a grapple, a shove, a "
+    "hand-off, a taken hand, an embrace -- when the story calls for it; such a shot shows ONE exchange between "
+    "exactly those two characters, both in frame for the whole shot, its Image: contains both identity sentences, "
+    "and its Motion: names both of them.")
+SHOTS_CAST_BLOCK_RULES_CONTACT = SHOTS_CAST_BLOCK_RULES.replace(
+    SHOTS_CAST_RULE_THREE, SHOTS_CAST_RULE_THREE_CONTACT).replace(SHOTS_CAST_RULE_FOUR, SHOTS_CAST_RULE_FOUR_CONTACT)
+SHOTS_REWRITE_SPLIT_SENTENCE = ("Where a shot showed two people touching, replace it with a wind-up shot of the one "
+                                "acting and a reaction shot of the one acted on. ")
+SHOTS_REWRITE_TEMPLATE_CONTACT = SHOTS_REWRITE_TEMPLATE.replace(SHOTS_REWRITE_SPLIT_SENTENCE, "")
+
 _TOP_LEVEL_KEYS = frozenset([
     "schema_version", "name", "trigger", "class_noun", "referring_phrase", "descriptor",
     "seed", "source", "strength", "status", "created_at", "dataset", "loras",
@@ -958,14 +989,15 @@ def identity_sentence(member):
     return "%s%s is %s." % (member.phrase[:1].upper(), member.phrase[1:], member.descriptor)
 
 
-def build_cast_block(members, shots=False):
+def build_cast_block(members, shots=False, allow_contact=False):
     lines = [CAST_BLOCK_HEADER]
     for m in members:
         lines.append('- "%s": %s.' % (m.phrase, m.descriptor))
     if shots:
         lines.append(SHOTS_IDENTITY_HEADER)
         lines += ["- " + identity_sentence(m) for m in members]
-    lines.append(SHOTS_CAST_BLOCK_RULES if shots else CAST_BLOCK_RULES)
+    lines.append((SHOTS_CAST_BLOCK_RULES_CONTACT if allow_contact else SHOTS_CAST_BLOCK_RULES) if shots
+                 else CAST_BLOCK_RULES)
     return "\n".join(lines)
 
 
@@ -1229,7 +1261,7 @@ def motion_problems(motion, phrases=(), max_actions=1):
 
 
 def shots_violations(text, panels, expected_panels, members, narration=True, ignore_facing=False,
-                     speaking_actions=1):
+                     speaking_actions=1, allow_contact=False):
     """Every shot-rule violation of a shots-mode story.md (shots spec 4.3; shots rules v2 spec 4),
     in this order: S1, S2, then per panel S3, S5, S6, S7, S8 (Motion:, then Image:), S9, S10,
     S11 (Image:, then Motion:), S12. text is the whole file; panels are bin/ltx-story-manifest
@@ -1237,7 +1269,8 @@ def shots_violations(text, panels, expected_panels, members, narration=True, ign
     are skipped). The roster is read even without members, so S8 knows an uncast story's
     extras and animals. narration False (--no-narration) drops the Narration: requirement.
     ignore_facing (the robust story engine) leaves a Motion: sentence that is exactly a pasted
-    "<Phrase> faces the camera." out of S5's action count."""
+    "<Phrase> faces the camera." out of S5's action count. allow_contact (--allow-contact, zimage
+    critic and allow contact spec 3.2) skips S7 and S8."""
     out = []
     if len(panels) != expected_panels:
         out.append("story: S1 panel count: expected exactly %d panels, found %d"
@@ -1279,25 +1312,27 @@ def shots_violations(text, panels, expected_panels, members, narration=True, ign
                 out.append("panel %d: S6 cast count: the shot names %d cast characters (%s); "
                            "at most %d" % (num, len(names), ", ".join(names),
                                            SHOTS_MAX_CAST_PER_PANEL))
-            found = find_phrases(p["motion"], [m.phrase for m in members] + others)
-            cast_found = [f for f in found if f.lower() in cast_phrases]
-            extra_found = [f for f in found if f in extras]
-            if cast_found and extra_found:
-                out.append("panel %d: S7 cast and extra: Motion: names %s together with %s; show "
-                           "the other character's action in its own shot, then cut to the cast "
-                           "character's reaction"
-                           % (num, ", ".join(repr(f) for f in cast_found),
-                              ", ".join(repr(f) for f in extra_found)))
-        for label, key in (("Motion", "motion"), ("Image", "image")):
-            sentences = [s for s in _SENTENCE_SPLIT_RE.split(p[key].strip()) if s.strip()]
-            if key == "motion":
-                sentences = [s for s in sentences if not _is_camera_sentence(s, humans + animals)]
-            for sentence in sentences:
-                contact = find_contact(sentence, humans, animals, descriptions)
-                if contact:
-                    out.append("panel %d: S8 contact: %s: %r acts on %r; two people touching on "
-                               "screen" % (num, label, contact[0], contact[1]))
-                    break
+            if not allow_contact:
+                found = find_phrases(p["motion"], [m.phrase for m in members] + others)
+                cast_found = [f for f in found if f.lower() in cast_phrases]
+                extra_found = [f for f in found if f in extras]
+                if cast_found and extra_found:
+                    out.append("panel %d: S7 cast and extra: Motion: names %s together with %s; show "
+                               "the other character's action in its own shot, then cut to the cast "
+                               "character's reaction"
+                               % (num, ", ".join(repr(f) for f in cast_found),
+                                  ", ".join(repr(f) for f in extra_found)))
+        if not allow_contact:
+            for label, key in (("Motion", "motion"), ("Image", "image")):
+                sentences = [s for s in _SENTENCE_SPLIT_RE.split(p[key].strip()) if s.strip()]
+                if key == "motion":
+                    sentences = [s for s in sentences if not _is_camera_sentence(s, humans + animals)]
+                for sentence in sentences:
+                    contact = find_contact(sentence, humans, animals, descriptions)
+                    if contact:
+                        out.append("panel %d: S8 contact: %s: %r acts on %r; two people touching on "
+                                   "screen" % (num, label, contact[0], contact[1]))
+                        break
         image_norm = " ".join(p["image"].split()).lower()
         for m in members:
             if (phrase_occurs(p["image"], m.phrase)
@@ -1370,7 +1405,7 @@ def shots_advisories(panels, members, motion_words=None):
     return out
 
 
-def shots_rewrite_block(violations, panels):
+def shots_rewrite_block(violations, panels, allow_contact=False):
     """The text appended to the Phase 1 prompt for each rewrite (shots spec 5.4; shots rules v2
     spec 3.10, 6). Violations of a SHOTS_RULE_GUIDANCE rule are grouped by rule, in that order,
     under the rule's guidance line; within a rule, violations with the same detail merge into one
@@ -1407,7 +1442,7 @@ def shots_rewrite_block(violations, panels):
         shown += count
     if shown < len(violations):
         lines.append("- ... and %d more" % (len(violations) - shown))
-    return SHOTS_REWRITE_TEMPLATE % ("\n".join(lines), panels)
+    return (SHOTS_REWRITE_TEMPLATE_CONTACT if allow_contact else SHOTS_REWRITE_TEMPLATE) % ("\n".join(lines), panels)
 
 
 def repair_cast_descriptions(text, members):

@@ -102,8 +102,8 @@ StoryContext = collections.namedtuple("StoryContext", [
     "ws", "story_id", "story_dir", "mode", "panels", "seconds", "narrative", "goal", "members",
     "seed_image", "seed_agent_image", "story_model", "context_window", "video_model",
     "auto_lora", "catalog", "pinned", "stills_pinned", "judge", "narration", "clip_seconds",
-    "panels_target", "length", "locations"],
-    defaults=(True, None, None, None, ()))
+    "panels_target", "length", "locations", "allow_contact"],
+    defaults=(True, None, None, None, (), False))
 # narration True: Narration: is voice-over or a character's spoken line. "speech"
 # (bin/ltx-movie --speech-only): Narration: is optional and, when present, a character's spoken
 # line. False (--no-narration): panels have no Narration: field and no narration check runs.
@@ -508,6 +508,12 @@ MODE_RULES = {
               "the contact itself is never on screen.\n\n"),
     "no_stills": "",
 }
+# Allow contact spec 3.3: the planner rule of a shots movie with --allow-contact (replaces MODE_RULES["shots"]).
+SHOTS_CONTACT_MODE_RULES = (
+    "Rules for this movie: contact is allowed. When two characters fight or touch -- a strike that lands, a "
+    "block, a grapple, a shove, a hand-off, a taken hand -- make it one beat whose cast is exactly those two "
+    "characters, both on screen, and give that beat ONE exchange: one character acts and the other receives or "
+    "answers that one action. One beat is still one action: a fight takes several beats, one exchange each.\n\n")
 # Shot prompt format spec SF3, D7: a speaking beat's action is physical, and it ends with the
 # speaker in frame and nobody else acting.
 SPEAKING_BEAT_SENTENCE = (" Write a speaking beat's action as what the speaker physically does, "
@@ -1325,7 +1331,8 @@ def build_plan_prompt(ctx, compatible, pins):
         ("@@CAMERA_RULE@@", CAMERA_RULE + ("" if ctx.narration is False
                                            else CAMERA_SPEAKING_SENTENCE)),
         ("@@LORA_PARAGRAPH@@", lora),
-        ("@@MODE_RULES@@", MODE_RULES[ctx.mode]),
+        ("@@MODE_RULES@@", SHOTS_CONTACT_MODE_RULES if ctx.mode == "shots" and ctx.allow_contact else
+         MODE_RULES[ctx.mode]),
         ("@@SPEAKER_RULE@@", SILENT_SPEAKER_RULE if ctx.narration is False
          else SPEAKER_RULE_KEEP_CAST if ctx.mode == "chained" and ctx.members else SPEAKER_RULE),
         ("@@BEAT_KEYS@@", beat_keys),
@@ -1492,6 +1499,8 @@ def normalize_plan(ctx, raw):
             "goal": ctx.goal, "seed_image": ctx.seed_image, "video_model": ctx.video_model,
             "auto_lora": ctx.auto_lora,
             "title": _clean_str(raw.get("title")), "logline": _clean_str(raw.get("logline"))}
+    if ctx.allow_contact:
+        plan["allow_contact"] = True       # allow contact spec 3.3: recorded only when on
     cast = []
     for item in _list_of_objects(raw, "cast", shape):
         descriptor = _clean_str(item.get("descriptor"))
@@ -3197,6 +3206,12 @@ PANEL_PROMPT_TEMPLATE = (
 SHOTS_PANEL_RULES = ("Rules for this shot: two people never touch on screen, nothing outside the "
                      "frame is ever mentioned, and who faces whom is shown with fixed left and "
                      "right screen direction.\n\n")
+SHOTS_PANEL_RULES_CONTACT = (
+    "Rules for this shot: two characters may touch on screen when this beat is a fight or a touch between "
+    "them, and then both stay in frame for the whole shot; nothing outside the frame is ever mentioned, and who "
+    "faces whom is shown with fixed left and right screen direction.\n\n")
+PLAN_ALLOW_CONTACT_NOTE = ("note: plan.json was planned with --allow-contact; keeping it on (to turn it off, "
+                           "replan with --force-story and without --allow-contact)")
 SEED_PANEL = ("An image is attached to this message. It IS this movie's first frame: describe in "
               "image exactly what it shows -- each person's pose and place in the frame, the "
               "background, the lighting, the colour palette and the visual style -- and start "
@@ -3275,6 +3290,14 @@ KEY_LINE_TEMPLATES = {
         "detail (where in the frame they start, how they move and where they end), then the "
         "camera sentence. Never chain actions with then, while, meanwhile, simultaneously, "
         "afterwards, followed by or a comma before and, and never use a semicolon."),
+    "shots_motion_contact": (
+        "motion: W1 to W2 words: ONE sentence naming BOTH characters of this shot by their referring phrases and "
+        "the ONE exchange between them during these @@SECONDS@@ seconds: the first character performs one "
+        "physical action on the second, and the second receives or answers it in the same sentence, after a "
+        "comma and \"who\" (for example \"<first phrase> drives a fist at <second phrase>, who blocks it with a "
+        "raised forearm\"), told in concrete detail (where in the frame each one is and where they end), then "
+        "the camera sentence. Both stay in frame. Never chain actions with then, while, meanwhile, "
+        "simultaneously, afterwards, followed by or a comma before and, and never use a semicolon."),
     "narration": ("narration: one sentence of 3 to 30 words of voice-over that nobody on screen "
                   "says aloud. Never put a spoken line here."),
     "narration_with_dialogue": ("narration: one sentence of 3 to 30 words of voice-over that "
@@ -4316,7 +4339,7 @@ def panel_checks(ctx, plan, parts, text, story_md_path):
         panels = _story_manifest(ctx.ws)._parse_prompts_md(story_md_path)[1]
         shots_hard, shots_other = split_shots(lib.shots_violations(
             text, panels, ctx.panels, ctx.members, ctx.narration is True, ignore_facing=True,
-            speaking_actions=2), ctx)
+            speaking_actions=2, allow_contact=ctx.allow_contact), ctx)
         hard += shots_hard
         advisory += shots_other + lib.shots_advisories(
             panels, ctx.members, motion_words=WORD_RANGES["shots"]["motion"])
@@ -4359,7 +4382,7 @@ def build_panel_prompt(ctx, plan, parts, k, fix=None, no_stills_rules=""):
     if ctx.mode == "no_stills":
         rules = "Rules:\n" + no_stills_rules + "\n\n" if no_stills_rules else ""
     elif ctx.mode == "shots":
-        rules = SHOTS_PANEL_RULES
+        rules = SHOTS_PANEL_RULES_CONTACT if ctx.allow_contact else SHOTS_PANEL_RULES
     else:
         rules = ""
     beat_lines = "\n".join((">> " if b["index"] == k else "   ")
@@ -4405,6 +4428,8 @@ def build_panel_prompt(ctx, plan, parts, k, fix=None, no_stills_rules=""):
             line = KEY_LINE_TEMPLATES["no_stills_prompt_speaking"]
         elif ctx.mode == "shots" and key == "image" and seed_omits_identities(ctx):
             line = KEY_LINE_TEMPLATES["shots_image_seeded"]
+        elif ctx.mode == "shots" and key == "motion" and ctx.allow_contact and len(beat["cast"]) == 2 and not speaks:
+            line = KEY_LINE_TEMPLATES["shots_motion_contact"]
         else:
             line = KEY_LINE_TEMPLATES["%s_%s" % (ctx.mode, key)]
         if key in ("image", "motion", "prompt") and ctx.narration == "speech":
@@ -5758,6 +5783,10 @@ def recheck(ctx, legacy_validate):
         ctx = ctx._replace(panels=plan["panels"], panels_target=(
             saved if isinstance(saved, int) and not isinstance(saved, bool)
             else plan["panels"]))
+    if (plan is not None and ctx.mode == "shots" and plan.get("allow_contact") is True
+            and not ctx.allow_contact):
+        print(PLAN_ALLOW_CONTACT_NOTE)
+        ctx = ctx._replace(allow_contact=True)
     if plan is not None:
         try:
             hard = ([] if ctx.mode == "shots"
@@ -5780,7 +5809,7 @@ def recheck(ctx, legacy_validate):
             if ctx.mode == "shots":
                 shots_hard, shots_other = split_shots(lib.shots_violations(
                     text, parsed, ctx.panels, ctx.members, ctx.narration is True,
-                    ignore_facing=True), ctx)
+                    ignore_facing=True, allow_contact=ctx.allow_contact), ctx)
                 hard += shots_hard
                 advisory += shots_other + lib.shots_advisories(parsed, ctx.members)
             if ctx.auto_lora:
@@ -5829,7 +5858,8 @@ def recheck(ctx, legacy_validate):
         text, parsed = _read_story(ctx, story_md)
         violations, others = split_shots(lib.shots_violations(text, parsed, ctx.panels,
                                                               ctx.members, ctx.narration is True,
-                                                              ignore_facing=True), ctx)
+                                                              ignore_facing=True,
+                                                              allow_contact=ctx.allow_contact), ctx)
         advisories = others + lib.shots_advisories(parsed, ctx.members)
     except OSError as e:
         violations, advisories = ["story: cannot read story.md: %s" % e], []
