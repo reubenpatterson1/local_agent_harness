@@ -949,7 +949,7 @@
     part(box, "summary").textContent = "checking and queueing " + sent.length + " seeds…";
     try {
       const res = await api("POST", box.endpoint, request);
-      if (res.status === 201 || res.status === 409) {
+      if (res.status === 201 || (res.status === 409 && res.data && res.data.seeds)) {
         sent.forEach(function (row, i) {
           const seed = res.data.seeds[i];
           folderResult(box, row, seed);
@@ -967,7 +967,7 @@
         } else {
           part(box, "summary").textContent = "nothing was queued";
         }
-      } else if (res.status === 400) {
+      } else if (res.status === 400 || res.status === 409) {
         part(box, "summary").textContent = folderError(res);
         part(box, "queue").disabled = false;
       } else {

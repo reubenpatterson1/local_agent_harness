@@ -393,3 +393,14 @@ def test_rit_rf5_seed_folder_preview_skips_the_probe(env, monkeypatch):
     status, _h, payload = mt.api(s, "POST", "/api/characters/seed-folder", body=dict(folder, preview=False))
     assert (status, payload["error"]) == (409, lib.EXTRA_REFS_TOOL_MSG % "bin/character create")
     assert lib.read_queue(state) == []
+
+
+# --- review fix: the folder Queue shows a 409 that has no per-seed result ------------------------------------
+
+def test_rit_folder_queue_409_without_seeds_shows_the_error():
+    _static, _html, js = _page()
+    body = _function(js, "  async function queueFolder(box) {")
+    assert "if (res.status === 201 || (res.status === 409 && res.data && res.data.seeds)) {" in body
+    assert "} else if (res.status === 400 || res.status === 409) {" in body
+    assert body.index("res.data.seeds)) {") < body.index("res.status === 400 || res.status === 409")
+    assert "folderError(res)" in body[body.index("res.status === 400 || res.status === 409"):]
