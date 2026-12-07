@@ -99,6 +99,7 @@ TEXT_TO_IMAGE_FAMILY = "qwen21"     # the only family that draws from text alone
 LEGACY_QWEN_MODEL = "qwen2511-q4"
 SCALE_MAX = 2.0
 LORAS_MSG = "loras must be a list of {id, scale}"
+REFS_MSG = "extra_refs must be a list of at most 9 {upload_id, caption} items"
 HF_TOKEN_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 # Custom edit LoRAs spec CL1: the registry file of the custom (user-added) Qwen edit LoRAs.
 USER_LORAS_ENV = "SEED_EDIT_USER_LORAS"
@@ -187,6 +188,55 @@ def qwen_selection(model_id, loras, model_key="qwen_model", loras_key="loras"):
     return model_id, registry_order(clean), None
 
 
+def extra_refs_cap_error(model_id, count):
+    """None when one edit of registry model model_id can take its own picture and count reference images, else the
+    request's error text (reference images spec 3.2)."""
+    if count == 0:
+        return None
+    entry = qwen_model(model_id)
+    cap = entry["max_references"]
+    if cap == 1:
+        return ("%s reads only the first picture, so it takes no reference images (%d given); choose a qwen21 model "
+                "(up to 9) or qwen2511-bf16 (up to 2)" % (entry["label"], count))
+    if 1 + count > cap:
+        return "%s takes at most %d reference images per edit (%d given)" % (entry["label"], cap - 1, count)
+    return None
+
+
+def clean_extra_refs(value, model_id):
+    """(clean, None) or (None, error) for a request's extra_refs (reference images spec 3.2): None and [] are []; the
+    first failing rule wins. clean is [{"upload_id", "caption"}] in order, each caption normalised as bin/seed-edit
+    and bin/character do (stripped, then of trailing "." and whitespace; "" is None). model_id is the edit's registry
+    model, or None (Z-Image). File existence is the server's check."""
+    if value is None:
+        return [], None
+    if not (isinstance(value, list) and len(value) <= lib.EXTRA_REFS_MAX
+            and all(isinstance(i, dict) and set(i) == {"upload_id", "caption"} for i in value)):
+        return None, REFS_MSG
+    clean = []
+    for k, item in enumerate(value, start=1):
+        upload_id, caption = item["upload_id"], item["caption"]
+        if not (isinstance(upload_id, str) and lib.UPLOAD_ID_RE.fullmatch(upload_id)):
+            return None, "reference image %d: upload %s not found" % (k, upload_id)
+        if caption is not None:
+            if not (isinstance(caption, str) and lib._argv_safe(caption)):
+                caption = ":"                      # fails the rule below
+            caption = caption.strip().rstrip(".").strip() or None
+        if caption is not None and (len(caption) > lib.EXTRA_REFS_CAPTION_MAX or ":" in caption
+                                    or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in caption)):
+            return None, ("reference image %d: caption must be at most 60 characters with no ':' and no control "
+                          "characters" % k)
+        clean.append({"upload_id": upload_id, "caption": caption})
+    if len(set(i["upload_id"] for i in clean)) != len(clean):
+        return None, "reference images must be distinct images"
+    if clean and model_id is None:
+        return None, "reference images need a Qwen edit model; Z-Image takes none"
+    error = extra_refs_cap_error(model_id, len(clean)) if clean else None
+    if error is not None:
+        return None, error
+    return clean, None
+
+
 def _qwen_fields(body, model):
     """Seed models SQ30 rows 9a-9i: (qwen_model, loras, None) cleaned, or (None, None, error)."""
     model_id, loras = body.get("qwen_model"), body.get("loras")
@@ -201,7 +251,8 @@ def _qwen_fields(body, model):
 
 def validate_run_request(body):
     """SG33: (clean, None) or (None, error) for a POST /api/seeds/runs body (a dict); the first
-    failing rule only, in the spec's order. Extra keys are ignored."""
+    failing rule only, in the spec's order. Extra keys are ignored. extra_refs is cleaned by clean_extra_refs (reference
+    images spec 3.2)."""
     prompt = body.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return None, "prompt is required"
@@ -237,6 +288,9 @@ def validate_run_request(body):
     source, error = _source(body.get("source"))
     if error is not None:
         return None, error
+    extra_refs, error = clean_extra_refs(body.get("extra_refs"), qwen_model_id if model == "qwen" else None)
+    if error is not None:
+        return None, error
     if model == "zimage":
         strength = STRENGTH_DEFAULT if strength is None else float(strength)
     else:
@@ -246,6 +300,8 @@ def validate_run_request(body):
              "seed": seed, "qwen_model": qwen_model_id, "loras": loras, "source": source}
     if critic is True:
         clean["critic"] = True
+    if extra_refs:
+        clean["extra_refs"] = extra_refs
     return clean, None
 
 
