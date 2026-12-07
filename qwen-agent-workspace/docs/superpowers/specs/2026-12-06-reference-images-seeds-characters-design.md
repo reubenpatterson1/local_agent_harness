@@ -150,7 +150,7 @@ same on the two screens that make the inputs of a movie:
 
 ### 1.3 Characters
 - **`bin/character`** (167 lines, **pinned**): `build_parser` `:49-99`, `--lora` `:84-86`. QCLT27
-  (`tests/test_character_tool.py:1271-1281`) pins three docstring substrings and one help substring (Section 4.3).
+  (`tests/test_character_tool.py:1271-1281`) pins three docstring substrings and one help substring (Section 4.2).
 - **`character_dataset.py`** (2145 lines, **pinned**):
   - `EDIT_PROMPT` `:173-178`; `edit_prompt` `:343-345`; `edit_plan` `:827-835`; `reference_prompt` `:931-935`;
     `TEXT_SKILL` `:919`.
@@ -222,7 +222,8 @@ which may predate `--extra-ref` (argparse would exit 2 only after the job is que
    shape). The flag of both tools is `--extra-ref PATH[:CAPTION]`, parsed by [XR] Decision 8: the whole value when
    it is an existing file (no caption), else split at the last `":"`; the caption is stripped, then of trailing
    `"."` and whitespace; an empty caption is no caption; at most 60 characters, no control character. The server
-   normalises captions the same way, so a caption round-trips unchanged.
+   normalises captions the same way, so a caption round-trips unchanged (cleaning twice can trim further, e.g. `a. .`
+   becomes `a.` on the server and `a` in the tool; the tool's value is the one recorded).
 2. **Cap [user].** At most `max_references - 1` refs for every edit model (9 for qwen21, 2 for qwen2511-bf16, 0 for
    qwen2511-q4), and never more than 9. This holds for the char_01 edit too: its total is k <= 9 <= cap.
 3. **Picture order and prompt [spec choice].** The own picture is Picture 1 and the refs follow in the given order.
@@ -1125,6 +1126,9 @@ error and before the `elif descriptor:` text-to-image check, add (so the branch 
 - Character job fields (only with refs): `"extra_refs": [{"upload_id", "caption"}, ...]`.
 - character.json (only with refs): `"references": [{"file": "references/ref_01.png", "caption": "the red scarf",
   "sha256": "<64 hex of the user's file>"}, ...]`; manifest.json gets the same list under `"references"`.
+- In character.json `references` the `sha256` is the hash of the user's original input bytes, not of the re-encoded
+  stored `references/ref_KK.png` (in run.json `extra_refs` it is the hash of the stored `ref_KK.<ext>`), so nothing
+  should check a stored file against it.
 
 ### 3.10 What changes for existing runs and records
 
@@ -1150,6 +1154,8 @@ error and before the `elif descriptor:` text-to-image check, add (so the branch 
   character_lib.py character_dataset.py lora_catalog.py pipeline_log.py z_image_skill.py ltx2_mlx_video_skill.py`
   and appends `, then to <that sha> (reference images on Seeds and Characters).` to the comment chain, before
   `# This invariant holds`. A later fix commit touching a pipeline file needs another re-pin right after it.
+  Note: BASELINE `319224e...` predates the merge with `critic-zimage-contact`; P1 actually moved it from `2ae3fa6`
+  to `bd6f442` (Case A).
 - **`test_cl_t34`** (`movie_ui_batch.py` sha): not touched (this branch does not edit `movie_ui_batch.py`).
 - **QET11** (`NEW_PY` tail, qwen_edit imports): the new test files are **not** added to `NEW_PY`; `qwen_edit.py`
   gets no import. Every edited Python file stays Python 3.9-compatible (no walrus, no `match`, no PEP 604/585
@@ -1162,7 +1168,8 @@ error and before the `elif descriptor:` text-to-image check, add (so the branch 
 | DK3 character_lib import set | `tests/test_dialogue.py:2026-2043` | no import added |
 | QET15 `_OPTIONAL_KEYS`/`_EDIT_KEYS` equality | `tests/test_location_lib.py:488-489` | new `_CHARACTER_OPTIONAL_KEYS`; `_OPTIONAL_KEYS` unchanged |
 | `_TOP_LEVEL_KEYS` | `character_lib.py:228-231` | unchanged; `references` is optional |
-| QCLT27 help/docstring | `tests/test_character_tool.py:1271-1281` | `--qwen-model` help unchanged; usage line 8 keeps `[--trigger WORD] [--seed N] [--qwen-model ID] [--lora ID=SCALE ...]`; the new usage text is on its own line; `(CHARACTER_TWO_SOURCE with --qwen-model is refused)` and `--regenerate keeps the engine a character was created with.` are untouched |
+| QCLT27 help/docstring | `tests/test_character_tool.py:1271-1281` | `--qwen-model` help unchanged; usage line 8 keeps `[--trigger WORD] [--seed N] [--qwen-model ID] [--lora ID=SCALE ...]`; the new usage text is on its own line; `(CHARACTER_TWO_SOURCE with --qwen-model is refused)` and `--regenerate keeps the engine a character was created with.` are untouched; the help text wraps differently because the `--extra-ref` metavar widens argparse's column, so the test's normalisation also rejoins words split at a hyphen when wrapped (`re.sub(r"(?<=\w)- (?=\w)", "-", ...)`, one edited line, 5.3) |
+| SGT34 `bin/seed-edit` import list | `tests/test_movie_ui_seedgen.py:1332-1336` | edited: `hashlib` added (3.3), 5.3 |
 | XRT23 Compose control | `tests/test_movie_ui_extra_refs.py:171-210` | Compose untouched; the new factory has different names |
 | Exact `seed_edit_argv` / `character_argv` | 1.2, 1.3 | new items only when `fields["extra_refs"]` is non-empty |
 | run.json / job fields / clean literals | 1.2 | new keys only with refs |
@@ -1182,6 +1189,9 @@ BASELINE and `test_cl_t34`'s sha. **This branch changes none of these counts (de
 | `len(DEFAULT_FIELDS)` | 37 | 38 | 0 |
 | `(FIELD_LEVELS, FIXED_KEYS, DEFAULT_FIELDS)` | (32, 5, 37) | (33, 5, 38) | 0 |
 | `test_mut26` BASELINE | 319224e | its P1 sha | moved by P1 |
+
+Note: `319224e` predates the merge with `critic-zimage-contact`; P1 actually moved BASELINE from `2ae3fa6` to
+`bd6f442` (Case A).
 
 New tests of this branch **must not** assert any of these counts, so they pass in either merge order.
 
@@ -1216,7 +1226,7 @@ tests in `tests/test_movie_ui_http.py`, `tests/test_vlm_lifecycle.py::test_bt30.
 | ID | Criterion | Verified by |
 |---|---|---|
 | RIK1 | The full suite has no failure beyond F0 (4.5) at P1 | gate |
-| RIK2 | Without refs nothing changes: every existing test passes unedited (except `test_mut26` in P1) | the suite, RI-T12, RI-T21, RI-T27 |
+| RIK2 | Without refs nothing changes: every existing test passes; the only edits to existing tests are `test_mut26` (P1), `test_sgt34`'s import list (+`hashlib`, C2, because 3.3 adds `import hashlib`) and QCLT27's whitespace normalisation (C4, see 4.2); no pinned substring changes | the suite, RI-T12, RI-T21, RI-T27 |
 | RIK3 | Every refusal happens before any model loads and before any job is queued or character directory made | RI-T8, RI-T10, RI-T14, RI-T24, RI-T25 |
 | RIK4 | Every Qwen edit lists its own picture then the refs, in order, and its prompt names each ref with the right picture number | RI-T9, RI-T13, RI-T15, RI-T16, RI-T19 |
 | RIK5 | Regenerate reuses the recorded refs and refuses a model that cannot take them | RI-T17, RI-T26 |
@@ -1340,7 +1350,7 @@ every test that passes refs)
   qwen_edit.jobs_timeout(...)) == 97200`.
 - **RI-T19 `test_rit19_registry_edits_pass_the_sources`**: `_run_registry_edit` with a spec whose jobs have
   `"images"` → the fake `run_jobs` jobs carry `"sources"` equal to them; without `"images"` → no `"sources"` key.
-- **RI-T20 `test_rit20_the_help_and_the_docstring`**: `bin/character create --help`, whitespace-normalised, contains
+- **RI-T20 `test_rit20_the_help_and_the_docstring`**: `bin/character create --help`, whitespace-normalised with hyphen wraps rejoined (as QCLT27), contains
   `--extra-ref PATH[:CAPTION]` and `without --seed-image, char_01 is a Qwen edit of these pictures instead of text
   alone`; `tool.__doc__` contains `[--extra-ref PATH[:CAPTION] ...]` twice and the paragraph's first sentence; the
   four QCLT27 substrings are still present.
@@ -1403,7 +1413,12 @@ every test that passes refs)
   2) and `Picture 1:` (first 1).
 
 ### 5.3 Existing tests edited
-Only `tests/test_movie_ui_builder.py::test_mut26`, in P1 (4.1). No other existing test changes.
+- `tests/test_movie_ui_builder.py::test_mut26`: BASELINE and comment chain, P1 (4.1).
+- `tests/test_movie_ui_seedgen.py::test_sgt34`: `"hashlib"` inserted after `"glob"` in the expected `bin/seed-edit`
+  import list, C2.
+- `tests/test_character_tool.py::test_qclt27_the_descriptor_qwen_help`: `import re`, and the help normalisation
+  becomes `re.sub(r"(?<=\w)- (?=\w)", "-", " ".join(proc.stdout.split()))`, C4. Reason: the `PATH[:CAPTION]` metavar
+  widens argparse's help column, so `Qwen-Image-2.1` wraps at a hyphen. The four pinned substrings are unchanged.
 
 ---
 
