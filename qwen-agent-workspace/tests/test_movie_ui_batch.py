@@ -35,7 +35,7 @@ EXPECTED_LEVELS = {
     "narrative": "replan", "goal": "replan", "panels": "replan", "length": "replan",
     "seed_upload": "replan", "mode": "replan", "characters": "replan", "locations": "replan",
     "narration": "replan", "story_legacy": "replan", "story_model": "replan", "judge": "replan",
-    "auto_lora": "replan",
+    "allow_contact": "replan", "auto_lora": "replan",
 }
 
 
@@ -77,7 +77,7 @@ def one(settings=None, base=None, **kw):
 def test_bt1_every_default_field_is_classified():
     assert set(batch.FIELD_LEVELS) | set(batch.FIXED_KEYS) == set(lib.DEFAULT_FIELDS)
     assert not set(batch.FIELD_LEVELS) & set(batch.FIXED_KEYS)
-    assert (len(batch.FIELD_LEVELS), len(batch.FIXED_KEYS), len(lib.DEFAULT_FIELDS)) == (32, 5, 37)
+    assert (len(batch.FIELD_LEVELS), len(batch.FIXED_KEYS), len(lib.DEFAULT_FIELDS)) == (33, 5, 38)
     assert batch.FIELD_LEVELS == EXPECTED_LEVELS
     assert batch.LEVELS == ("render", "stills", "replan")
     assert batch.LEVEL_LABELS == {"render": "Render", "stills": "New stills", "replan": "Re-plan"}

@@ -57,10 +57,10 @@ def test_xrt19_fields_flags_and_argv(state):
     keys = list(lib.DEFAULT_FIELDS)
     assert keys[keys.index("seed_edit_loras") + 1] == "extra_refs"
     assert lib.DEFAULT_FIELDS["extra_refs"] == []
-    assert len(lib.DEFAULT_FIELDS) == 37
+    assert len(lib.DEFAULT_FIELDS) == 38
     assert lib.FIELD_FLAGS[-2:] == (("extra_refs", ("--extra-ref",)),
                                     ("seed_edit", ("--seed-edit-model", "--seed-edit-lora")))
-    assert len(lib.FIELD_FLAGS) == 35
+    assert len(lib.FIELD_FLAGS) == 36
     base = mt.fields(WS, seed_upload=UP, action="movie", seed_edit_model="qwen21-q4", seed_edit_loras=UNC,
                      no_low_ram=True, extra_refs=[{"upload_id": U2, "caption": " the sword "},
                                                   {"upload_id": U3, "caption": None}])

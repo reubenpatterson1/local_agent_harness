@@ -46,7 +46,7 @@ FIELD_LEVELS = {
     "seed_outpaint": "stills",
     "narrative": "replan", "goal": "replan", "panels": "replan", "length": "replan",
     "seed_upload": "replan", "mode": "replan", "characters": "replan", "locations": "replan",
-    "narration": "replan", "story_model": "replan", "story_legacy": "replan", "judge": "replan",
+    "narration": "replan", "story_model": "replan", "story_legacy": "replan", "judge": "replan", "allow_contact": "replan",
     "auto_lora": "replan",
 }
 
@@ -248,6 +248,7 @@ def merge(last_fields, variant, story_id, fork_id, ws_real):
         fork["critic"] = False              # rule 12f: no critic without an edit
     if fork["mode"] != "shots":
         fork["critic"] = False              # rule 12f: the critic is for shots mode only
+        fork["allow_contact"] = False       # rule 12i: contact is for shots mode only
     # Qwen stills spec 2.10: Qwen-Image-2.1 stills need shots mode and no seed (rule 12h); a fork of a Qwen stills run
     # keeps the variant's critic, else the original's (which the width/height rule above cleared for the seed edit),
     # whatever the order of the variant's keys.

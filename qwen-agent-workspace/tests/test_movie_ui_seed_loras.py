@@ -416,7 +416,7 @@ def test_cl_t34_batch_forks_are_unchanged():
         "narrative": "replan", "goal": "replan", "panels": "replan", "length": "replan",
         "seed_upload": "replan", "mode": "replan", "characters": "replan", "locations": "replan",
         "narration": "replan", "story_model": "replan", "story_legacy": "replan", "judge": "replan",
-        "auto_lora": "replan"}
+        "allow_contact": "replan", "auto_lora": "replan"}
     root = subprocess.run(["git", "-C", WS, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if root.returncode != 0:
         pytest.skip("not a git checkout")

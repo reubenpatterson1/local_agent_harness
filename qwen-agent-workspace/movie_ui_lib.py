@@ -963,7 +963,7 @@ DEFAULT_FIELDS = {
     "video_loras": [], "stills_loras": [],
     "qwen_stills_model": None, "qwen_stills_loras": None,
     "characters": [], "locations": [], "location_strength": None, "action_loras": [],
-    "story_legacy": False, "judge": False, "no_low_ram": False, "panel_timeout": None,
+    "story_legacy": False, "judge": False, "allow_contact": False, "no_low_ram": False, "panel_timeout": None,
     "overwrite_movie": False, "redo": [],
 }
 NARRATION_MODES = ("full", "speech", "none")   # voice-over and speech / speech only / none
@@ -975,7 +975,8 @@ FIELD_FLAGS = (
     ("fps", ("--fps",)), ("frames", ("--frames",)),
     ("resolution", ("--video-width", "--video-height")), ("seed_upload", ("--seed-image",)),
     ("model", ("--model",)), ("gemma", ("--gemma",)), ("story_model", ("--story-model",)),
-    ("goal", ("--goal",)), ("shots", ("--shots",)), ("no_stills", ("--no-stills",)),
+    ("goal", ("--goal",)), ("shots", ("--shots",)), ("allow_contact", ("--allow-contact",)),
+    ("no_stills", ("--no-stills",)),
     ("video_loras", ("--lora",)), ("stills_loras", ("--stills-lora",)),
     ("qwen_stills", ("--qwen-stills-model", "--qwen-stills-lora")),
     ("characters", ("--character",)), ("locations", ("--location",)),
@@ -1076,6 +1077,8 @@ def build_argv(fields, ws_real, state, py=sys.executable):
                 argv.append("--critic")
         elif not fields["seed_upload"] and fields.get("critic") is True:
             argv.append("--critic")   # zimage critic spec 2.9: the Z-Image stills
+        if fields.get("allow_contact") is True:
+            argv.append("--allow-contact")   # allow contact spec 3.7
     elif fields["mode"] == "no_stills":
         argv.append("--no-stills")
     for item in ordered(fields["video_loras"]):
@@ -1179,6 +1182,16 @@ def _rule_seed_edit(fields):
 
 
 QWEN_STILLS_MODELS = ("qwen21-q4", "qwen21-q8", "qwen21-bf16")   # bin/ltx-movie QWEN_STILLS_MODELS
+
+
+def _rule_allow_contact(fields):
+    """V1 rule 12i (allow contact spec 3.7): allow_contact is a bool, and true only in shots mode."""
+    value = fields.get("allow_contact", False)
+    if not isinstance(value, bool):
+        return ["allow contact must be true or false"]
+    if value and fields.get("mode") != "shots":
+        return ["allow contact needs shots mode"]
+    return []
 
 
 def _rule_qwen_stills(fields):
@@ -1731,6 +1744,7 @@ def validate_fields(fields, ws_real, state):
     errors += _rule_critic(fields)                                           # 12f
     errors += _rule_seed_outpaint(fields)                                    # 12g
     errors += _rule_qwen_stills(fields)                                      # 12h
+    errors += _rule_allow_contact(fields)                                    # 12i
     errors += _rule_flags(fields)                                            # 13
     errors += _rule_action(fields)                                           # 14
     if fields.get("story_legacy") is True and (fields.get("judge") is True or fields.get("auto_lora") is False

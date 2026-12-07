@@ -587,6 +587,7 @@
       no_low_ram: $("#c-no-low-ram").checked, panel_timeout: numberOrNull("#c-panel-timeout"),
       overwrite_movie: $("#c-overwrite").checked, redo: []
     };
+    out.allow_contact = out.mode === "shots" && supported.allow_contact !== false && $("#c-allow-contact").checked;   // allow contact spec 3.7
     // Qwen stills spec 2.8: a shots movie without a seed sends the Qwen-Image-2.1 selection when that engine is chosen.
     const qwenStills = out.mode === "shots" && !out.seed_upload && !byFolder && S.composeStillsEngine === "qwen"
       && supported.qwen_stills === true ? STILLS_PICKER.selection() : null;
@@ -685,6 +686,7 @@
     gate($("#c-write-story"), $("#c-write-story-reason"), []);
     gate($("#c-smoke"), $("#c-smoke-reason"), ["render"]);
     show($("#c-check-seams-box"), mode === "chained");
+    show($("#c-allow-contact-box"), mode === "shots" && !(S.options && S.options.supported && S.options.supported.allow_contact === false));   // allow contact spec 3.7
     const engine = composeEngineUpdate(mode);
     COMPOSE_PICKER.update();
     const seedEditOn = composeSeedEditActive();
@@ -1045,6 +1047,7 @@
     $("#c-action-strength").value = actionStrength === null || actionStrength === undefined ? "" : actionStrength;
     $("#c-story-legacy").checked = Boolean(f.story_legacy);
     $("#c-judge").checked = Boolean(f.judge);
+    $("#c-allow-contact").checked = f.allow_contact === true;   // allow contact spec 3.7
     $("#c-no-low-ram").checked = Boolean(f.no_low_ram);
     $("#c-panel-timeout").value = fields && fields.panel_timeout ? fields.panel_timeout : "";
     $("#c-overwrite").checked = Boolean(f.overwrite_movie);
@@ -1367,13 +1370,13 @@
     ["Re-plan", [["size", "Size"], ["goal", "Goal"], ["seed_upload", "Seed image"], ["mode", "Mode"],
                  ["story_model", "Story model"], ["auto_lora", "Auto-pick catalog LoRAs"], ["narration", "Narration"],
                  ["characters", "Cast"], ["locations", "Locations"], ["story_legacy", "Legacy story engine"],
-                 ["judge", "Judge with Claude"]]]
+                 ["judge", "Judge with Claude"], ["allow_contact", "Allow contact"]]]
   ];
   // The Compose control each single-control setting copies (BF38).
   const BATCH_CONTROLS = {
     gemma: "#c-gemma", goal: "#c-goal", story_model: "#c-story-model", frames: "#c-frames", fps: "#c-fps",
     panel_timeout: "#c-panel-timeout", location_strength: "#c-location-strength", no_low_ram: "#c-no-low-ram",
-    auto_lora: "#c-auto-lora", story_legacy: "#c-story-legacy", judge: "#c-judge", mode: "#c-mode",
+    auto_lora: "#c-auto-lora", story_legacy: "#c-story-legacy", judge: "#c-judge", allow_contact: "#c-allow-contact", mode: "#c-mode",
     narration: "#c-narration", characters: "#c-characters", locations: "#c-locations"
   };
 
@@ -1538,7 +1541,7 @@
       node = cloneControl(BATCH_CONTROLS[key]);
       node.value = f[key] === null || f[key] === undefined ? "" : String(f[key]);
       read = function () { const out = {}; out[key] = nodeNumber(node); return out; };
-    } else if (["no_low_ram", "auto_lora", "story_legacy", "judge"].indexOf(key) >= 0) {
+    } else if (["no_low_ram", "auto_lora", "story_legacy", "judge", "allow_contact"].indexOf(key) >= 0) {
       node = cloneControl(BATCH_CONTROLS[key]);
       node.checked = key === "auto_lora" ? f.auto_lora !== false : Boolean(f[key]);
       read = function () { const out = {}; out[key] = node.checked; return out; };

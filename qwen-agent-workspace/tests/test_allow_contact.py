@@ -18,12 +18,18 @@ sys.path.insert(0, WS)
 sys.path.insert(0, os.path.join(WS, "tests"))
 
 import character_lib  # noqa: E402
+import movie_ui_batch as batch  # noqa: E402
+import movie_ui_lib as lib  # noqa: E402
+import movie_ui_testutil as mt  # noqa: E402
 import story_engine_testutil as seu  # noqa: E402
 import test_shots_mode as sm  # noqa: E402
 from test_shots_mode import lib_dir  # noqa: E402,F401
 import test_ltx_movie_shots_seed as sse  # noqa: E402
 from test_ltx_movie_shots_seed import clean_env  # noqa: E402,F401
 from test_ltx_movie_zimage_critic import DOC_ZIMAGE  # noqa: E402
+from test_movie_ui_critic import v1_env  # noqa: E402,F401
+from test_movie_ui_qwen_stills import STILLS_FAKE  # noqa: E402
+from test_movie_ui_shots_zimage import _compose_page_code, _node  # noqa: E402
 
 
 def _load(name, rel):
@@ -357,3 +363,98 @@ def test_act11_iterate_story():
         p = dict(plan) if value is None else dict(plan, allow_contact=value)
         assert "--allow-contact" not in iterate.build_engine_cmd("s", p), value
     assert "--allow-contact" not in iterate.build_engine_cmd("s", dict(plan, mode="chained", allow_contact=True))
+
+
+# --- ACT20-ACT23: the movie-ui carries allow_contact (spec 3.7, 3.8) ---------------------------------------------
+
+CONTACT_HTML = ('    <label id="c-allow-contact-box" hidden><input id="c-allow-contact" type="checkbox"> Allow contact: '
+                'any two characters in a shot may touch (a strike that lands, a grapple, a taken hand) instead of '
+                'being cut into a shot of each. Contact shots render less reliably.</label>\n')
+JS_CONTACT = (
+    '    show($("#c-allow-contact-box"), mode === "shots" && !(S.options && S.options.supported && '
+    'S.options.supported.allow_contact === false));   // allow contact spec 3.7\n',
+    '    out.allow_contact = out.mode === "shots" && supported.allow_contact !== false && '
+    '$("#c-allow-contact").checked;   // allow contact spec 3.7\n',
+    '    $("#c-allow-contact").checked = f.allow_contact === true;   // allow contact spec 3.7\n')
+
+
+def _page():
+    static = os.path.join(WS, "static", "movie-ui")
+    with open(os.path.join(static, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    with open(os.path.join(static, "app.js"), encoding="utf-8") as f:
+        js = f.read()
+    return html, js
+
+
+def test_act20_fields_flags_argv_v1(v1_env):
+    state, ws = v1_env["state"], v1_env["ws"]
+
+    def errors(**kw):
+        return lib.validate_fields(mt.fields(ws, **kw), ws, state)
+
+    keys = list(lib.DEFAULT_FIELDS)
+    flags = [k for k, _f in lib.FIELD_FLAGS]
+    assert lib.DEFAULT_FIELDS["allow_contact"] is False and keys[keys.index("judge") + 1] == "allow_contact"
+    assert flags[flags.index("shots") + 1] == "allow_contact"
+    assert dict(lib.FIELD_FLAGS)["allow_contact"] == ("--allow-contact",)
+    argv = lib.build_argv(mt.fields(mt.WS, action="movie", mode="shots", critic=True, allow_contact=True),
+                          mt.WS, state)
+    assert argv[argv.index("--shots"):argv.index("--shots") + 3] == ["--shots", "--critic", "--allow-contact"]
+    assert argv[-1] == "--no-review"
+    assert "--allow-contact" not in lib.build_argv(mt.fields(mt.WS, action="movie", mode="shots"), mt.WS, state)
+    assert errors(mode="shots", allow_contact="yes") == ["allow contact must be true or false"]
+    assert errors(mode="chained", allow_contact=True) == ["allow contact needs shots mode"]
+    assert errors(mode="shots", allow_contact=True) == []
+    with open(os.path.join(mt.FIXTURES, "ltx-movie-help-old.txt"), encoding="utf-8") as f:
+        old = lib.parse_help_flags(f.read())
+    assert lib.supported_map(old)["allow_contact"] is False
+
+
+def test_act21_page():
+    html, js = _page()
+    assert html.count('id="c-allow-contact-box"') == 1 and html.count('id="c-allow-contact"') == 1
+    assert html.count(CONTACT_HTML) == 1 and "data-field" not in CONTACT_HTML and " hidden>" in CONTACT_HTML
+    assert html.index('id="c-mode"') < html.index('id="c-allow-contact-box"') < html.index('id="c-engine"')
+    for line in JS_CONTACT:
+        assert js.count(line) == 1, line
+    assert '["judge", "Judge with Claude"], ["allow_contact", "Allow contact"]]]' in js
+    assert 'judge: "#c-judge", allow_contact: "#c-allow-contact"' in js
+    assert '["no_low_ram", "auto_lora", "story_legacy", "judge", "allow_contact"]' in js
+
+
+def test_act22_compose_and_fill_in_node():
+    import shutil
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    script = _compose_page_code() + STILLS_FAKE + (
+        'function run(mode, ticked) {\n'
+        '  $("#c-mode").value = mode;\n'
+        '  $("#c-allow-contact").checked = ticked;\n'
+        '  return composeFields("movie").allow_contact;\n'
+        '}\n'
+        'const out = [run("shots", true), run("chained", true)];\n'
+        'S.options = {supported: {allow_contact: false}};\n'
+        'out.push(run("shots", true));\n'
+        'fillCompose({allow_contact: true});\n'
+        'out.push($("#c-allow-contact").checked);\n'
+        'fillCompose({});\n'
+        'out.push($("#c-allow-contact").checked);\n'
+        'console.log(JSON.stringify(out));')
+    assert _node(script) == [True, False, False, True, False]
+
+
+def test_act23_batch_level_and_merge(v1_env):
+    state = v1_env["state"]
+    assert batch.FIELD_LEVELS["allow_contact"] == "replan"
+    orig = mt.fields(mt.WS, action="movie", mode="shots", allow_contact=True)
+
+    def fork(s):
+        return batch.merge(orig, {"settings": s, "prompt": {}}, "s1", None, mt.WS)[1]
+
+    assert fork({"mode": "chained"})["allow_contact"] is False and fork({"narrative": "Later."})["allow_contact"] is True
+    level, _diff, _w = batch.classify(orig, dict(orig, allow_contact=False), "s1", mt.WS, state, True)
+    assert level == "replan"
+    with open(os.path.join(mt.WS, "movie_ui_batch.py"), encoding="utf-8") as f:
+        src = f.read()
+    assert src.count("seed_conform") == 2 and "image_critic" not in src
