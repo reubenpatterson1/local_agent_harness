@@ -28,9 +28,11 @@ SHOTS = dict(seed_upload=uss.UP, mode="shots")
 STILLS = [{"id": None, "path": "/a.safetensors", "strength": 1, "kind": None}]
 STATIC = os.path.join(mt.WS, "static", "movie-ui")
 ENGINE_HTML = ('      <option value="no_stills" data-field="no_stills">no stills</option>\n    </select></label>\n'
+               '    <label id="c-allow-contact-box" hidden><input id="c-allow-contact" type="checkbox"> Allow contact: any two characters in a shot may touch (a strike that lands, a grapple, a taken hand) instead of being cut into a shot of each. Contact shots render less reliably.</label>\n'
                '    <label>Stills engine <select id="c-engine"></select></label> '
                '<span id="c-engine-note" class="muted"></span>\n')
 BUTTONS_ENGINE = ('    show($("#c-check-seams-box"), mode === "chained");\n'
+                  '    show($("#c-allow-contact-box"), mode === "shots" && !(S.options && S.options.supported && S.options.supported.allow_contact === false));   // allow contact spec 3.7\n'
                   '    const engine = composeEngineUpdate(mode);\n'
                   '    COMPOSE_PICKER.update();\n')
 BUTTONS_BOX = ('    const zimageSeed = shotsSeed && engine === "zimage";\n'

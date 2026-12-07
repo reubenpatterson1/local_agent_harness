@@ -28,8 +28,8 @@ WS = mt.WS
 UP = "a" * 64 + ".png"
 UNC = [{"id": "uncensored", "scale": 1}]
 RUN = "se-20261102-141500-a1b2"
-RULE_12F = ("the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode with a "
-            "Qwen stills model")
+RULE_12F = ("the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode "
+            "without a seed image")
 
 
 @pytest.fixture
@@ -119,7 +119,7 @@ def test_ict21_the_compose_field_flag_argv_and_v1(v1_env):
     assert errors(critic="yes", **shots) == ["critic must be true or false"]
     assert errors(critic=1, **shots) == ["critic must be true or false"]
     assert errors(critic=True, seed_upload=UP, mode="chained", seed_edit_model="qwen21-q4") == [RULE_12F]
-    assert errors(critic=True, mode="shots") == [RULE_12F]
+    assert errors(critic=True, mode="shots") == []
     assert errors(critic=True, seed_upload=UP, mode="shots", seed_edit_model="as-is") == [RULE_12F]
     assert lib.validate_fields(dict((k, v) for k, v in mt.fields(ws, **shots).items() if k != "critic"),
                                ws, state) == []

@@ -123,6 +123,17 @@ Qwen --seed-edit-model ID judges every panel's seed edit with the local VLM betw
 failures with new seeds (--critic-rounds, default 2); the best attempt is the still, and seed_edits.json records
 each panel's verdict. It loads image_critic.py by path, only with --critic.
 
+Z-Image critic (docs/superpowers/specs/2026-12-06-zimage-critic-and-allow-contact-design.md): --critic with --shots
+and Z-Image stills judges every still the stills groups rendered, with the local VLM, after the groups, and renders
+the failures again in their stills group with new seeds (bin/ltx-story-images --panel-seed); the best attempt is the
+still, and zimage_stills.json records each panel's verdict. Panel 1 of --seed-edit-model as-is (the seed) and the
+--cast-refs-model panels are not judged.
+
+Allow contact (the same spec): --allow-contact with --shots lets any two characters in a shot touch on screen, both
+in frame: the planner, the panel writer, the legacy template, the cast block and the rewrite request say so, and
+the S7 and S8 shot rules are not checked. plan.json records "allow_contact": true, and a re-check of that story
+keeps contact on even without the flag.
+
 Seed outpaint (docs/superpowers/specs/2026-11-27-seed-outpaint-design.md): --seed-outpaint with --seed-image fixes
 the video at 1024x576. Phase 0 conforms the seed to 16:9: it scales a seed within 3% of 16:9 and otherwise extends
 the scene around it with one Qwen edit, pastes the original back over the centre at the 2048x1152 still size,
@@ -219,6 +230,24 @@ QWEN_STILLS_CAST_WARNING = ("Warning: --qwen-stills-model draws every panel from
                             "LoRA, trigger word or reference picture; use the default Z-Image engine to draw the cast "
                             "with their stills LoRAs")
 QWEN_STILLS_MOVE_WHY = "(a Qwen-Image-2.1 still; the Z-Image engine renders this panel again)"
+ZIMAGE_STILLS_SCHEMA = "ltx-movie.zimage-stills.v1"        # zimage critic spec 2.7
+ZIMAGE_CRITIC_MODEL = "z-image-turbo"                      # the model_id edit_with_critic logs
+ZIMAGE_CRITIC_LABEL = "Z-Image"
+ZIMAGE_CRITIC_MIN_AVAIL_GIB = 20.0                         # character_dataset.GENERATE_MIN_AVAIL_GIB (:201)
+ZIMAGE_CRITIC_DRY = ("Image critic: after the stills groups, the local VLM (bin/story-server mlx-vision) judges every "
+                     "Z-Image still they render for broken bodies and renders the failures again in their stills "
+                     "group with new seeds, at most %d redo rounds; the best attempt is kept and every verdict is "
+                     "recorded in %s.")
+ZIMAGE_CRITIC_DRY_SEED = " Panel 1 is the seed and is not judged."
+ZIMAGE_CRITIC_DRY_CAST_REFS = " The cast-reference panels (Qwen edits) are not judged."
+
+
+def _zimage_stills_paths(story_dir):
+    """The Z-Image critic's files in the story directory (zimage critic spec 2.7)."""
+    return {"record": os.path.join(story_dir, "zimage_stills.json"),
+            "work": os.path.join(story_dir, "zimage_stills")}
+
+
 # Cast references (docs/superpowers/specs/2026-11-09-shots-multi-reference-stills-design.md, CR5), a test option: in
 # shots mode without a seed image, a panel whose Image: names two cast characters is one Qwen edit with both
 # characters' reference stills as Picture 1 and Picture 2.
@@ -390,11 +419,47 @@ SEED_IMAGE_POSTFACE = """Reminder, because the attached image is the first frame
 
 Do not verify the file with run_python or any other tool. Emit no other text."""
 
+# Allow contact spec 3.4: (old, new) passages of STORY_PROMPT_TEMPLATE_SHOTS with --allow-contact, applied before
+# .format, each exactly once.
+SHOTS_CONTACT_REPLACEMENTS = (
+    ('Motion: <10-25 words: one sentence naming ONE character by their referring phrase and the ONE physical action '
+     'they perform during these {seconds} seconds, then a separate short sentence about the camera, for example '
+     '"The camera stays static.">',
+     'Motion: <10-25 words: one sentence naming ONE character by their referring phrase and the ONE physical action '
+     'they perform during these {seconds} seconds -- or, in a contact shot, naming BOTH characters by their '
+     'referring phrases and the ONE exchange between them -- then a separate short sentence about the camera, for '
+     'example "The camera stays static.">'),
+    ("The Motion: action sentence gives one character one action: never chain",
+     "The Motion: action sentence gives one character one action, or a contact shot's two characters one "
+     "exchange: never chain"),
+    ("Fights and touch. Two people never touch on screen. Split every strike, grab, push, thrust or block into two "
+     "consecutive panels: first a wind-up shot that shows only the attacker (raising the blade, drawing back the "
+     "arm, lunging forward), then a hard cut to a reaction shot that shows only the person who is hit (recoiling, "
+     "staggering, clutching the wound, falling). The contact itself is never on screen; the cut implies it. Show a "
+     "hand-off, a taken hand or a helping hand the same way: one shot of the person who gives or reaches, then one "
+     "shot of the person who receives. Each of these shots shows one person, and its Motion: names no one else.",
+     "Fights and touch. Any two characters may touch on screen, whether or not they are in the Cast list. Show each "
+     "strike, grab, push, thrust, block, hand-off or taken hand between two characters as one contact shot with "
+     "both of them in frame for the whole shot: its "
+     "Image: describes both (each with their sentence from the Characters section) where they stand at the start "
+     "of the exchange, and its Motion: is one sentence naming both by their referring phrases in which the first "
+     "acts and the second receives or answers it after a comma and \"who\" (for example: <first phrase> swings a "
+     "sword at <second phrase>, who blocks it with a raised blade). One shot is one exchange, so a fight takes "
+     "several shots. A shot shows at most two characters."),
+)
+
+ALLOW_CONTACT_RERUN_HINT = "Hint: if this story was written with --allow-contact, pass --allow-contact again."
+
 
 def build_story_prompt(narrative, story_id, panels, no_stills=False, seed_image=False, *,
-                       seconds, cast_block=None, shots=False):
+                       seconds, cast_block=None, shots=False, allow_contact=False):
     template = (STORY_PROMPT_TEMPLATE_NO_STILLS if no_stills
                 else STORY_PROMPT_TEMPLATE_SHOTS if shots else STORY_PROMPT_TEMPLATE)
+    if shots and allow_contact and not no_stills:
+        for old, new in SHOTS_CONTACT_REPLACEMENTS:
+            if template.count(old) != 1:
+                raise ValueError("the shots story template no longer has exactly one %r passage" % old[:40])
+            template = template.replace(old, new, 1)
     rendered = template.format(narrative=narrative, story_id=story_id, panels=panels,
                                seconds=seconds)
     if cast_block:
@@ -489,11 +554,14 @@ def build_parser():
                          help="with --seed-edit-model ID: a registry LoRA of that model's family, 0 < SCALE <= 2 "
                               "(repeatable); none listed means no LoRA")
     parser.add_argument("--critic", dest="critic", action="store_true",
-                         help="with --shots and either --seed-image with a Qwen --seed-edit-model ID or "
-                              "--qwen-stills-model ID: the local VLM (bin/story-server mlx-vision) judges every "
-                              "panel's Qwen still for broken bodies between Qwen batches and redoes the failures with "
-                              "new seeds; the best attempt is kept and flagged when none passes. See "
-                              "docs/superpowers/specs/2026-11-27-image-critic-design.md.")
+                         help="with --shots: the local VLM (bin/story-server mlx-vision) judges every panel's still "
+                              "for broken bodies and redoes the failures with new seeds, between the stills batches: "
+                              "the Qwen edits of the seed (--seed-image with a Qwen --seed-edit-model ID), the "
+                              "Qwen-Image-2.1 stills (--qwen-stills-model ID) or the Z-Image stills (otherwise; panel "
+                              "1 of --seed-edit-model as-is is the seed and is not judged, nor are the "
+                              "--cast-refs-model panels); the best attempt is kept and flagged when none passes. See "
+                              "docs/superpowers/specs/2026-11-27-image-critic-design.md and "
+                              "2026-12-06-zimage-critic-and-allow-contact-design.md.")
     parser.add_argument("--critic-rounds", dest="critic_rounds", type=int, default=None, metavar="N",
                          help="with --critic: at most N redo rounds (0 to 4, default 2; 0 judges without redoing)")
     parser.add_argument("--seed-outpaint", dest="seed_outpaint", action="store_true",
@@ -599,6 +667,13 @@ def build_parser():
                               "stills and clips (and movie.mp4) aside into "
                               "<story>/redo/<stamp>-<pid>/ and re-render only those panels; "
                               "every other panel is reused")
+    parser.add_argument("--allow-contact", dest="allow_contact", action="store_true", default=False,
+                         help="with --shots: any two characters in a shot may touch on screen -- a strike that "
+                              "lands, a block, a grapple, a hand-off -- in one shot with both in frame, instead of "
+                              "the default split into a shot of the one acting and a shot of the one acted on; the "
+                              "S7 and S8 shot rules are not checked. A story planned with it keeps it on a re-check "
+                              "(plan.json). Contact shots render less reliably. See "
+                              "docs/superpowers/specs/2026-12-06-zimage-critic-and-allow-contact-design.md.")
     parser.add_argument("--cast-refs-model", dest="cast_refs_model", default=None, metavar="ID",
                          help="a test option for --shots without --seed-image: every panel whose Image: names two "
                               "cast characters (--character/--cast) is rendered by this Qwen registry edit model "
@@ -1177,7 +1252,8 @@ def _resolve_casting(args):
                   "runs: the override is used verbatim, so the Cast block cannot be added",
                   file=sys.stderr)
             return 2
-        args.cast_block = lib.build_cast_block(members, shots=getattr(args, "shots", False))
+        args.cast_block = lib.build_cast_block(members, shots=getattr(args, "shots", False),
+                                           allow_contact=getattr(args, "allow_contact", False))
     else:
         with open(story_md, encoding="utf-8") as f:
             text = f.read()
@@ -1469,7 +1545,7 @@ def _resolve_seed_context(args):
 
 
 def _resolve_critic(args):
-    """--critic/--critic-rounds (image critic spec 2.9): returns 0, or 2 after one Error: line. args.critic_rounds
+    """--critic/--critic-rounds (image critic spec 2.9; zimage critic spec 2.8): returns 0, or 2 after one Error: line. args.critic_rounds
     stays None for the default (image_critic.DEFAULT_ROUNDS). Loads nothing: Phase 2 loads image_critic.py."""
     if args.critic_rounds is not None and not args.critic:
         print("Error: --critic-rounds needs --critic", file=sys.stderr)
@@ -1483,10 +1559,8 @@ def _resolve_critic(args):
         print("Error: --critic cannot be combined with --seed-context: a redone still would change every later "
               "panel's context picture", file=sys.stderr)
         return 2
-    if not (args.shots and ((getattr(args, "seed_image", None) and getattr(args, "seed_edit", None))
-                            or getattr(args, "qwen_stills", None))):
-        print("Error: --critic needs --shots with --seed-image and a Qwen --seed-edit-model ID, or --shots with "
-              "--qwen-stills-model ID: the image critic judges Qwen stills only", file=sys.stderr)
+    if not args.shots:
+        print("Error: --critic needs --shots: the image critic judges the shots stills", file=sys.stderr)
         return 2
     path = os.path.join(WS, "image_critic.py")
     if not os.path.isfile(path):
@@ -1943,6 +2017,15 @@ def _resolve_shots(args):
     return 0
 
 
+def _resolve_allow_contact(args):
+    """--allow-contact (allow contact spec 3.4): returns 0, or 2 after one Error: line. Touches nothing."""
+    if getattr(args, "allow_contact", False) and not args.shots:
+        print("Error: --allow-contact needs --shots: it lifts the shots-mode rule that two people never touch on "
+              "screen", file=sys.stderr)
+        return 2
+    return 0
+
+
 def _list_characters(raw_argv):
     """--list-characters: print bin/character list's table and exit, before argparse (so no
     --story-id or narrative is required) and before the lockfile, the sudo check, the review
@@ -2265,7 +2348,8 @@ def phase1_story(args):
                                          bool(getattr(args, "seed_image", None)),
                                          seconds=_clip_seconds(args),
                                          cast_block=getattr(args, "cast_block", None),
-                                         shots=getattr(args, "shots", False))
+                                         shots=getattr(args, "shots", False),
+                                    allow_contact=getattr(args, "allow_contact", False))
         with open(os.path.join(_story_dir(args.story_id), "story_prompt.txt"), "w",
                   encoding="utf-8") as f:
             f.write(prompt)
@@ -2427,7 +2511,8 @@ def _write_story_prompt(args, story_dir):
                                 bool(getattr(args, "seed_image", None)),
                                 seconds=_clip_seconds(args),
                                 cast_block=getattr(args, "cast_block", None),
-                                shots=getattr(args, "shots", False))
+                                shots=getattr(args, "shots", False),
+                                    allow_contact=getattr(args, "allow_contact", False))
     with open(os.path.join(story_dir, "story_prompt.txt"), "w", encoding="utf-8") as f:
         f.write(prompt)
 
@@ -2463,7 +2548,8 @@ def _story_context(args, dry_run=False):
         narration=False if args.no_narration else "speech" if args.speech_only else True,
         clip_seconds=args.frames / float(args.fps),
         panels_target=getattr(args, "panels_target", None), length=getattr(args, "length", None),
-        locations=list(getattr(args, "location_pins", None) or []))
+        locations=list(getattr(args, "location_pins", None) or []),
+        allow_contact=bool(getattr(args, "allow_contact", False)))
 
 
 def _no_stills_rules():
@@ -2724,7 +2810,7 @@ def _shots_repair_s9(lib, story_md, members):
     return panels
 
 
-def _shots_check(lib, story_md, expected_panels, members, repair=False):
+def _shots_check(lib, story_md, expected_panels, members, repair=False, allow_contact=False):
     """(violations, advisories) for a shots-mode story.md (shots spec 4). With repair, S9 is
     first repaired in place (shots rules v2 spec 5.3)."""
     if repair:
@@ -2735,7 +2821,8 @@ def _shots_check(lib, story_md, expected_panels, members, repair=False):
     except OSError as e:
         return ["story: cannot read story.md: %s" % e], []
     panels = _load_story_panels(story_md)
-    return (lib.shots_violations(text, panels, expected_panels, members),
+    return (lib.shots_violations(text, panels, expected_panels, members,
+                                allow_contact=allow_contact),
             lib.shots_advisories(panels, members))
 
 
@@ -2759,13 +2846,17 @@ def _phase1_shots_finish(args, story_md, authored):
                   "again." % story_md, file=sys.stderr)
             return 1
     violations, advisories = _shots_check(lib, story_md, args.panels, members,
-                                          repair=authored is not None)
+                                          repair=authored is not None,
+                                          allow_contact=getattr(args, "allow_contact", False))
     if violations and authored is None:
         print("Error: story.md breaks the shot rules:", file=sys.stderr)
         for v in violations:
             print("  - %s" % v, file=sys.stderr)
         print("Hand-edit %s to fix the violations above and rerun, or pass --force-story to have "
               "the story model write a new one." % story_md, file=sys.stderr)
+        if not getattr(args, "allow_contact", False) and any(
+                ": S7 cast and extra:" in v or ": S8 contact:" in v for v in violations):
+            print(ALLOW_CONTACT_RERUN_HINT, file=sys.stderr)
         return 2
     if violations and not os.path.isfile(story_md):
         print("Error: qwen-agent exited 0 without writing %s; nothing to rewrite. Rerun the same "
@@ -2798,7 +2889,8 @@ def _phase1_shots_finish(args, story_md, authored):
             print("  - %s" % v)
         os.replace(story_md, moved)
         rejected.append(moved)
-        rewrite = authored["prompt"] + "\n\n" + lib.shots_rewrite_block(violations, args.panels)
+        rewrite = authored["prompt"] + "\n\n" + lib.shots_rewrite_block(violations, args.panels,
+                                                                  allow_contact=getattr(args, "allow_contact", False))
         name = ("story_prompt.rewrite.txt" if attempt == 1
                 else "story_prompt.rewrite-%d.txt" % attempt)
         with open(os.path.join(story_dir, name), "w", encoding="utf-8") as f:
@@ -2820,7 +2912,8 @@ def _phase1_shots_finish(args, story_md, authored):
             print("Error: shots rewrite %d of %d failed; the rejected draft(s) are kept at %s"
                   % (attempt, lib.SHOTS_MAX_REWRITES, ", ".join(rejected)), file=sys.stderr)
             return rc
-        violations, advisories = _shots_check(lib, story_md, args.panels, members, repair=True)
+        violations, advisories = _shots_check(lib, story_md, args.panels, members, repair=True,
+                                              allow_contact=getattr(args, "allow_contact", False))
     if not args.no_review:
         with open(story_md) as f:
             content = f.read()
@@ -3025,9 +3118,11 @@ def _phase2_shots(args, cmd, exclude=()):
                                                   getattr(args, "location_pins", None) or []), exclude)
     os.makedirs(paths["images_dir"], exist_ok=True)
     failed = []
+    rendered = []
     for k, (names, panels) in enumerate(groups, start=1):
         label = "%s; panels %s" % (", ".join(names) or "no character LoRAs", _panel_list(panels))
-        if not _shots_missing_stills(args, panels):
+        missing = _shots_missing_stills(args, panels)
+        if not missing:
             print("stills group %d/%d (%s): every still exists; skipped" % (k, len(groups), label))
             continue
         group_cmd = list(cmd)
@@ -3037,9 +3132,12 @@ def _phase2_shots(args, cmd, exclude=()):
         print("stills group %d/%d (%s); log: %s" % (k, len(groups), label, log_path))
         print("Running: %s" % shlex.join(group_cmd))
         rc = _stream_and_tee(group_cmd, log_path)
+        rendered += [(k, n) for n in missing]
         if rc != 0:
             failed.append("  - stills group %d/%d (%s) exited %d -- see %s"
                           % (k, len(groups), label, rc, log_path))
+    if getattr(args, "critic", False):
+        _zimage_critic(args, cmd, groups, rendered)   # zimage critic spec 2.6
     if failed:
         print("Error: ltx-story-images exited nonzero for %d of %d stills groups:"
               % (len(failed), len(groups)), file=sys.stderr)
@@ -3051,6 +3149,129 @@ def _phase2_shots(args, cmd, exclude=()):
               "all exist are skipped.", file=sys.stderr)
         return 1
     return 0
+
+
+class ZImageCriticUnavailable(Exception):
+    """The Z-Image redo cannot start (zimage critic spec 2.5): image_critic catches it as qe.Unavailable."""
+
+
+class _ZImageCriticRunner(object):
+    """The qwen_edit-shaped generator image_critic.edit_with_critic drives for Z-Image shots stills (zimage critic
+    spec 2.5). cmd is phase2_stills's ltx-story-images command; names is {group number: the group's names}. Each
+    run_jobs call is one redo round: one ltx-story-images child per stills group, in group order."""
+
+    Unavailable = ZImageCriticUnavailable
+
+    def __init__(self, args, cmd, names):
+        self.args, self.cmd, self.names = args, list(cmd), dict(names)
+        self.batches = 0
+
+    def run_jobs(self, model_id, loras, jobs, width, height, skill, work_dir, log_path=None, on_result=None,
+                 noun="job"):
+        self.batches += 1
+        by_group = {}
+        for job in jobs:
+            by_group.setdefault(job["group"], []).append(job)
+        results, failures = [], []
+        for k in sorted(by_group):
+            group_jobs = sorted(by_group[k], key=lambda job: job["n"])
+            panels = [job["n"] for job in group_jobs]
+            out_dir = os.path.join(work_dir, "critic", "redo%d-group%02d" % (self.batches, k))
+            os.makedirs(out_dir, exist_ok=True)
+            for name in ["images.json"] + ["panel_%02d.png" % n for n in panels]:
+                if os.path.lexists(os.path.join(out_dir, name)):
+                    os.remove(os.path.join(out_dir, name))
+            cmd = list(self.cmd)
+            cmd[cmd.index("--out-dir") + 1] = out_dir
+            cmd[cmd.index("--only") + 1] = _panel_list(panels)
+            cmd.append("--shots")
+            for job in group_jobs:
+                cmd += ["--panel-seed", "%d=%d" % (job["n"], job["seed"])]
+            log = os.path.join(out_dir, "stills.log")
+            print("critic: Z-Image redo of panels %s (stills group %d: %s); log: %s"
+                  % (_panel_list(panels), k, ", ".join(self.names.get(k, ())) or "no character LoRAs", log))
+            print("Running: %s" % shlex.join(cmd))
+            rc = _stream_and_tee(cmd, log)
+            images_json = os.path.join(out_dir, "images.json")
+            try:
+                with open(images_json, encoding="utf-8") as f:
+                    status = dict((e["index"], e["status"]) for e in json.load(f)["panels"])
+            except (OSError, ValueError, KeyError, TypeError):
+                status = {}
+                failures.append("ltx-story-images exited %d without writing %s" % (rc, images_json))
+            for job in group_jobs:
+                produced = os.path.join(out_dir, "panel_%02d.png" % job["n"])
+                if status.get(job["n"]) == "ok" and os.path.isfile(produced):
+                    os.replace(produced, job["output_path"])
+                    word = "ok"
+                elif status.get(job["n"]) == "blocked":
+                    word = "blocked"
+                else:
+                    word = "failed"
+                results.append({"n": job["n"], "output_path": job["output_path"], "status": word, "seconds": None})
+        return results, ("; ".join(failures) if failures else None)
+
+    def wait_for_memory(self, floor, label, tag="ltx-movie"):
+        if not _wait_for_avail(floor, self.args.avail_timeout):
+            raise ZImageCriticUnavailable("less than %g GiB available for %s after waiting %d s"
+                                          % (floor, label, self.args.avail_timeout))
+
+    def memory_floor(self, model_id, references=1):
+        return ZIMAGE_CRITIC_MIN_AVAIL_GIB
+
+    def label(self, model_id):
+        return ZIMAGE_CRITIC_LABEL
+
+
+def _zimage_critic(args, cmd, groups, rendered):
+    """The image critic on the Z-Image shots stills this run rendered (zimage critic spec 2.6): rendered is
+    [(group number, panel)] from _phase2_shots. Panel 1 on the shots Z-Image seed path (the seed) is left out; the
+    cast-reference panels are never in groups. Judges with image_critic.edit_with_critic through _ZImageCriticRunner,
+    round 0 being the stills already in images/; records every verdict in zimage_stills.json. Returns nothing:
+    Phase 2's return code does not depend on the critic."""
+    paths = _story_paths(args.story_id)
+    files = _zimage_stills_paths(paths["story_dir"])
+    names = dict((k, names) for k, (names, _panels) in enumerate(groups, start=1))
+    todo = [(k, n) for k, n in rendered if not (_shots_zimage_seed(args) and n == 1)]
+    if not todo:
+        print("critic: every Z-Image still of this run was reused; nothing to judge")
+        return
+    total = len(_load_story_panels(paths["story_md"]))
+    redone = set(n for _k, n in todo)
+    entries = {}
+    for n, entry in _shots_seed_entries(files["record"], ZIMAGE_STILLS_SCHEMA).items():
+        still = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+        if n not in redone and os.path.isfile(still) and entry.get("still_sha256") == _sha256_file(still):
+            entries[n] = entry
+    jobs, results0 = [], []
+    for k, n in todo:
+        still = os.path.join(paths["images_dir"], "panel_%02d.png" % n)
+        ok = os.path.isfile(still)
+        jobs.append({"n": n, "seed": args.image_seed, "source": None, "sources": [], "group": k,
+                     "output_path": still})
+        results0.append({"n": n, "output_path": still, "status": "ok" if ok else "failed", "seconds": None})
+        if ok:
+            entries[n] = {"n": n, "status": "ok", "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          "seed": args.image_seed, "group": k, "group_names": list(names[k]),
+                          "still": "images/panel_%02d.png" % n, "still_sha256": _sha256_file(still)}
+    _write_shots_seed_record(files["record"], entries, total, ZIMAGE_STILLS_SCHEMA)
+
+    def on_verdict(n, block):
+        entries[n]["critic"] = block
+        _write_shots_seed_record(files["record"], entries, total, ZIMAGE_STILLS_SCHEMA)
+
+    def on_best(n, output_path):
+        entries[n]["still_sha256"] = _sha256_file(output_path)
+        _write_shots_seed_record(files["record"], entries, total, ZIMAGE_STILLS_SCHEMA)
+        print("panel %d -> %s (critic: a better attempt of the Z-Image still)" % (n, output_path))
+
+    os.makedirs(files["work"], exist_ok=True)
+    ic = _image_critic()
+    rounds = ic.DEFAULT_ROUNDS if args.critic_rounds is None else args.critic_rounds
+    still_w, still_h = _still_size(args)
+    ic.edit_with_critic(_ZImageCriticRunner(args, cmd, names), ZIMAGE_CRITIC_MODEL, [], jobs, still_w, still_h, None,
+                        files["work"], rounds=rounds, total=total, on_verdict=on_verdict, on_best=on_best,
+                        noun="panel", tag="ltx-movie", results0=results0)
 
 
 def phase_release_story_server(args):
@@ -4556,6 +4777,19 @@ def _print_robust_phase1(args, paths):
     print()
 
 
+def _print_zimage_critic_plan(args):
+    """The dry-run line of the Z-Image critic (zimage critic spec 2.8); nothing without --critic."""
+    if not getattr(args, "critic", False):
+        return
+    text = ZIMAGE_CRITIC_DRY % (2 if args.critic_rounds is None else args.critic_rounds,
+                                _zimage_stills_paths(_story_paths(args.story_id)["story_dir"])["record"])
+    if _shots_zimage_seed(args):
+        text += ZIMAGE_CRITIC_DRY_SEED
+    if getattr(args, "cast_refs", None):
+        text += ZIMAGE_CRITIC_DRY_CAST_REFS
+    print(text)
+
+
 def _print_shots_stills_plan(args, cmd, exclude=()):
     """Phase 2's dry-run lines in shots mode (shots spec 5.8). Touches nothing. The panels in exclude (the
     cast-reference panels, cast refs spec CR12) are left out of every group."""
@@ -4568,6 +4802,7 @@ def _print_shots_stills_plan(args, cmd, exclude=()):
         print("Stills groups: computed from story.md after Phase 1 -- one run per distinct set of "
               "cast stills LoRAs, each with --only <PANELS> (that group's panels):")
         print("Command: %s" % shlex.join(group_cmd))
+        _print_zimage_critic_plan(args)
         return
     groups = _exclude_groups(_shots_stills_groups(story_md, getattr(args, "cast_members", None) or [],
                                                   getattr(args, "location_pins", None) or []), exclude)
@@ -4579,6 +4814,7 @@ def _print_shots_stills_plan(args, cmd, exclude=()):
         print("stills group %d/%d (%s; panels %s)%s"
               % (k, len(groups), ", ".join(names) or "no character LoRAs", _panel_list(panels), skip))
         print("Command: %s" % shlex.join(group_cmd))
+    _print_zimage_critic_plan(args)
 
 
 def _print_shots_seed_plan(args):
@@ -4794,7 +5030,8 @@ def _print_dry_run_plan(args):
                                  bool(getattr(args, "seed_image", None)),
                                  seconds=_clip_seconds(args),
                                  cast_block=getattr(args, "cast_block", None),
-                                 shots=getattr(args, "shots", False))
+                                 shots=getattr(args, "shots", False),
+                                    allow_contact=getattr(args, "allow_contact", False))
 
     print("=== DRY RUN: ltx-movie phase plan (story-id=%s) ===" % args.story_id)
     print()
@@ -5059,6 +5296,9 @@ def main(argv=None):
 
     _resolve_story_panels(args)
     rc = _resolve_shots(args)
+    if rc:
+        return rc
+    rc = _resolve_allow_contact(args)
     if rc:
         return rc
     rc = _resolve_casting(args)
