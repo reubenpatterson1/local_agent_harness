@@ -344,3 +344,16 @@ def test_act10c_rewrite_path_passes_the_flag(tmp_path, monkeypatch, capsys):
     authored = {"prompt": "P", "cmd": ["x", "y"], "timeout": 1, "before": None}
     assert movie._phase1_shots_finish(args, md, authored) == 0
     assert seen["rewrite"] == [True] and seen["viol"] and set(seen["viol"]) == {True}
+
+
+iterate = _load("iterate_story_for_allow_contact", "bin/iterate-story")
+
+
+def test_act11_iterate_story():
+    plan = dict(seu.plan_json("shots", 3), mode="shots", narrative="n", panels=3, seed_image=None, goal=None)
+    cmd = iterate.build_engine_cmd("s", dict(plan, allow_contact=True))
+    assert cmd[cmd.index("--shots") + 1] == "--allow-contact"
+    for value in (None, False, 1, "true"):                     # None = key absent; 1 and "true": Review Focus 4
+        p = dict(plan) if value is None else dict(plan, allow_contact=value)
+        assert "--allow-contact" not in iterate.build_engine_cmd("s", p), value
+    assert "--allow-contact" not in iterate.build_engine_cmd("s", dict(plan, mode="chained", allow_contact=True))
