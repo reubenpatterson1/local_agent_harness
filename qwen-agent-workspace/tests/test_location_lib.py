@@ -24,6 +24,9 @@ sys.path.insert(0, os.path.join(WS, "tests"))
 
 import location_testutil as lt  # noqa: E402
 import story_engine_testutil as seu  # noqa: E402
+import movie_ui_seedgen as seedgen  # noqa: E402
+from test_character_lib import (CLV_ITEMS, CLV_SELECTION, LORAS_TEXT, clv_bad_items,  # noqa: E402
+                                clv_good_items, clv_write_registry)
 
 
 def _load(name, rel):
@@ -447,8 +450,7 @@ def _bad_edits():
     no_steps = dict((k, v) for k, v in EDIT.items() if k != "steps")
     model = {"id": "qwen21-q4"}
     keys = "must be an object with exactly the keys loras, qwen_model, scheduler, steps, got %r"
-    loras_text = ("loras must be a list of objects with exactly the keys file, id, repo (non-empty strings) and "
-                  "scale (a number in (0, 2]), got %r")
+    loras_text = LORAS_TEXT
     out = [("x", keys % ("x",)), (no_steps, keys % (no_steps,)),
            (dict(EDIT, qwen_model=model), "qwen_model must be an object with exactly the keys id and repo, both "
             "non-empty strings, got %r" % (model,))]
@@ -484,8 +486,10 @@ def test_qet15_the_optional_edit_key(env):
     for rel in ("location_lib.py", "character_lib.py"):
         with open(os.path.join(WS, rel), encoding="utf-8") as f:
             sources.append(f.read())
-    assert _code_of(sources[0], "_edit_problem") == _code_of(sources[1], "_edit_problem")
-    for name in ("_OPTIONAL_KEYS", "_EDIT_KEYS", "_EDIT_MODEL_KEYS", "_EDIT_LORA_KEYS"):
+    for function in ("_edit_lora_ok", "_edit_problem"):
+        assert _code_of(sources[0], function) == _code_of(sources[1], function), function
+    for name in ("_OPTIONAL_KEYS", "_EDIT_KEYS", "_EDIT_MODEL_KEYS", "_EDIT_LORA_KEYS", "_EDIT_HF_LORA_KEYS",
+                 "_EDIT_LOCAL_LORA_KEYS", "_EDIT_REMOVED_LORA_KEYS", "_EDIT_LORA_SHAPES"):
         assert getattr(ll, name) == getattr(cl, name), name
 
 
@@ -501,3 +505,27 @@ def test_qclt6_a_text_location_records_its_qwen_engine(env):
         assert _raises(ll.validate_location, dict(data, edit=bad)) == "edit: " + text, bad
     del data["edit"]
     ll.validate_location(data, name="harbour-street")
+
+
+# --- CLV-T3, CLV-T4 (custom LoRA validator spec V1-V5): the recorded LoRA items in location.json -----------
+
+def test_clv_t3_every_recorded_lora_item_validates(env):
+    clv_write_registry()
+    edit = seedgen.qwen_settings("qwen2511-q4", CLV_SELECTION)
+    assert edit["loras"] == CLV_ITEMS
+    for data, name in ((lt.harbour(env["locations"]), "harbour-street"),
+                       (lt.mill(env["locations"], status="untrained", source="photos"), "old-mill")):
+        data = dict(data, edit=edit)
+        ll.validate_location(data, name=name)
+        ll.write_location(data)
+        assert ll.load_location(name)["edit"] == edit
+        ll.validate_location(dict(data, edit=dict(EDIT, loras=clv_good_items())), name=name)
+
+
+def test_clv_t4_other_lora_items_are_refused(env):
+    data = lt.harbour(env["locations"])
+    cases = [EDIT["loras"] + [bad] for bad in clv_bad_items()] + [{"id": "uncensored"}, None]
+    assert len(cases) == 97
+    for loras in cases:
+        assert _raises(ll.validate_location, dict(data, edit=dict(EDIT, loras=loras))) == (
+            "edit: " + LORAS_TEXT % (loras,)), loras
