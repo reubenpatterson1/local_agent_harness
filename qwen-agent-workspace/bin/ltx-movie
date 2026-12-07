@@ -129,6 +129,11 @@ the failures again in their stills group with new seeds (bin/ltx-story-images --
 still, and zimage_stills.json records each panel's verdict. Panel 1 of --seed-edit-model as-is (the seed) and the
 --cast-refs-model panels are not judged.
 
+Allow contact (the same spec): --allow-contact with --shots lets any two characters in a shot touch on screen, both
+in frame: the planner, the panel writer, the legacy template, the cast block and the rewrite request say so, and
+the S7 and S8 shot rules are not checked. plan.json records "allow_contact": true, and a re-check of that story
+keeps contact on even without the flag.
+
 Seed outpaint (docs/superpowers/specs/2026-11-27-seed-outpaint-design.md): --seed-outpaint with --seed-image fixes
 the video at 1024x576. Phase 0 conforms the seed to 16:9: it scales a seed within 3% of 16:9 and otherwise extends
 the scene around it with one Qwen edit, pastes the original back over the centre at the 2048x1152 still size,
@@ -414,11 +419,47 @@ SEED_IMAGE_POSTFACE = """Reminder, because the attached image is the first frame
 
 Do not verify the file with run_python or any other tool. Emit no other text."""
 
+# Allow contact spec 3.4: (old, new) passages of STORY_PROMPT_TEMPLATE_SHOTS with --allow-contact, applied before
+# .format, each exactly once.
+SHOTS_CONTACT_REPLACEMENTS = (
+    ('Motion: <10-25 words: one sentence naming ONE character by their referring phrase and the ONE physical action '
+     'they perform during these {seconds} seconds, then a separate short sentence about the camera, for example '
+     '"The camera stays static.">',
+     'Motion: <10-25 words: one sentence naming ONE character by their referring phrase and the ONE physical action '
+     'they perform during these {seconds} seconds -- or, in a contact shot, naming BOTH characters by their '
+     'referring phrases and the ONE exchange between them -- then a separate short sentence about the camera, for '
+     'example "The camera stays static.">'),
+    ("The Motion: action sentence gives one character one action: never chain",
+     "The Motion: action sentence gives one character one action, or a contact shot's two characters one "
+     "exchange: never chain"),
+    ("Fights and touch. Two people never touch on screen. Split every strike, grab, push, thrust or block into two "
+     "consecutive panels: first a wind-up shot that shows only the attacker (raising the blade, drawing back the "
+     "arm, lunging forward), then a hard cut to a reaction shot that shows only the person who is hit (recoiling, "
+     "staggering, clutching the wound, falling). The contact itself is never on screen; the cut implies it. Show a "
+     "hand-off, a taken hand or a helping hand the same way: one shot of the person who gives or reaches, then one "
+     "shot of the person who receives. Each of these shots shows one person, and its Motion: names no one else.",
+     "Fights and touch. Any two characters may touch on screen, whether or not they are in the Cast list. Show each "
+     "strike, grab, push, thrust, block, hand-off or taken hand between two characters as one contact shot with "
+     "both of them in frame for the whole shot: its "
+     "Image: describes both (each with their sentence from the Characters section) where they stand at the start "
+     "of the exchange, and its Motion: is one sentence naming both by their referring phrases in which the first "
+     "acts and the second receives or answers it after a comma and \"who\" (for example: <first phrase> swings a "
+     "sword at <second phrase>, who blocks it with a raised blade). One shot is one exchange, so a fight takes "
+     "several shots. A shot shows at most two characters."),
+)
+
+ALLOW_CONTACT_RERUN_HINT = "Hint: if this story was written with --allow-contact, pass --allow-contact again."
+
 
 def build_story_prompt(narrative, story_id, panels, no_stills=False, seed_image=False, *,
-                       seconds, cast_block=None, shots=False):
+                       seconds, cast_block=None, shots=False, allow_contact=False):
     template = (STORY_PROMPT_TEMPLATE_NO_STILLS if no_stills
                 else STORY_PROMPT_TEMPLATE_SHOTS if shots else STORY_PROMPT_TEMPLATE)
+    if shots and allow_contact and not no_stills:
+        for old, new in SHOTS_CONTACT_REPLACEMENTS:
+            if template.count(old) != 1:
+                raise ValueError("the shots story template no longer has exactly one %r passage" % old[:40])
+            template = template.replace(old, new, 1)
     rendered = template.format(narrative=narrative, story_id=story_id, panels=panels,
                                seconds=seconds)
     if cast_block:
@@ -626,6 +667,13 @@ def build_parser():
                               "stills and clips (and movie.mp4) aside into "
                               "<story>/redo/<stamp>-<pid>/ and re-render only those panels; "
                               "every other panel is reused")
+    parser.add_argument("--allow-contact", dest="allow_contact", action="store_true", default=False,
+                         help="with --shots: any two characters in a shot may touch on screen -- a strike that "
+                              "lands, a block, a grapple, a hand-off -- in one shot with both in frame, instead of "
+                              "the default split into a shot of the one acting and a shot of the one acted on; the "
+                              "S7 and S8 shot rules are not checked. A story planned with it keeps it on a re-check "
+                              "(plan.json). Contact shots render less reliably. See "
+                              "docs/superpowers/specs/2026-12-06-zimage-critic-and-allow-contact-design.md.")
     parser.add_argument("--cast-refs-model", dest="cast_refs_model", default=None, metavar="ID",
                          help="a test option for --shots without --seed-image: every panel whose Image: names two "
                               "cast characters (--character/--cast) is rendered by this Qwen registry edit model "
@@ -1204,7 +1252,8 @@ def _resolve_casting(args):
                   "runs: the override is used verbatim, so the Cast block cannot be added",
                   file=sys.stderr)
             return 2
-        args.cast_block = lib.build_cast_block(members, shots=getattr(args, "shots", False))
+        args.cast_block = lib.build_cast_block(members, shots=getattr(args, "shots", False),
+                                           allow_contact=getattr(args, "allow_contact", False))
     else:
         with open(story_md, encoding="utf-8") as f:
             text = f.read()
@@ -1968,6 +2017,15 @@ def _resolve_shots(args):
     return 0
 
 
+def _resolve_allow_contact(args):
+    """--allow-contact (allow contact spec 3.4): returns 0, or 2 after one Error: line. Touches nothing."""
+    if getattr(args, "allow_contact", False) and not args.shots:
+        print("Error: --allow-contact needs --shots: it lifts the shots-mode rule that two people never touch on "
+              "screen", file=sys.stderr)
+        return 2
+    return 0
+
+
 def _list_characters(raw_argv):
     """--list-characters: print bin/character list's table and exit, before argparse (so no
     --story-id or narrative is required) and before the lockfile, the sudo check, the review
@@ -2290,7 +2348,8 @@ def phase1_story(args):
                                          bool(getattr(args, "seed_image", None)),
                                          seconds=_clip_seconds(args),
                                          cast_block=getattr(args, "cast_block", None),
-                                         shots=getattr(args, "shots", False))
+                                         shots=getattr(args, "shots", False),
+                                    allow_contact=getattr(args, "allow_contact", False))
         with open(os.path.join(_story_dir(args.story_id), "story_prompt.txt"), "w",
                   encoding="utf-8") as f:
             f.write(prompt)
@@ -2452,7 +2511,8 @@ def _write_story_prompt(args, story_dir):
                                 bool(getattr(args, "seed_image", None)),
                                 seconds=_clip_seconds(args),
                                 cast_block=getattr(args, "cast_block", None),
-                                shots=getattr(args, "shots", False))
+                                shots=getattr(args, "shots", False),
+                                    allow_contact=getattr(args, "allow_contact", False))
     with open(os.path.join(story_dir, "story_prompt.txt"), "w", encoding="utf-8") as f:
         f.write(prompt)
 
@@ -2488,7 +2548,8 @@ def _story_context(args, dry_run=False):
         narration=False if args.no_narration else "speech" if args.speech_only else True,
         clip_seconds=args.frames / float(args.fps),
         panels_target=getattr(args, "panels_target", None), length=getattr(args, "length", None),
-        locations=list(getattr(args, "location_pins", None) or []))
+        locations=list(getattr(args, "location_pins", None) or []),
+        allow_contact=bool(getattr(args, "allow_contact", False)))
 
 
 def _no_stills_rules():
@@ -2749,7 +2810,7 @@ def _shots_repair_s9(lib, story_md, members):
     return panels
 
 
-def _shots_check(lib, story_md, expected_panels, members, repair=False):
+def _shots_check(lib, story_md, expected_panels, members, repair=False, allow_contact=False):
     """(violations, advisories) for a shots-mode story.md (shots spec 4). With repair, S9 is
     first repaired in place (shots rules v2 spec 5.3)."""
     if repair:
@@ -2760,7 +2821,8 @@ def _shots_check(lib, story_md, expected_panels, members, repair=False):
     except OSError as e:
         return ["story: cannot read story.md: %s" % e], []
     panels = _load_story_panels(story_md)
-    return (lib.shots_violations(text, panels, expected_panels, members),
+    return (lib.shots_violations(text, panels, expected_panels, members,
+                                allow_contact=allow_contact),
             lib.shots_advisories(panels, members))
 
 
@@ -2784,13 +2846,17 @@ def _phase1_shots_finish(args, story_md, authored):
                   "again." % story_md, file=sys.stderr)
             return 1
     violations, advisories = _shots_check(lib, story_md, args.panels, members,
-                                          repair=authored is not None)
+                                          repair=authored is not None,
+                                          allow_contact=getattr(args, "allow_contact", False))
     if violations and authored is None:
         print("Error: story.md breaks the shot rules:", file=sys.stderr)
         for v in violations:
             print("  - %s" % v, file=sys.stderr)
         print("Hand-edit %s to fix the violations above and rerun, or pass --force-story to have "
               "the story model write a new one." % story_md, file=sys.stderr)
+        if not getattr(args, "allow_contact", False) and any(
+                ": S7 cast and extra:" in v or ": S8 contact:" in v for v in violations):
+            print(ALLOW_CONTACT_RERUN_HINT, file=sys.stderr)
         return 2
     if violations and not os.path.isfile(story_md):
         print("Error: qwen-agent exited 0 without writing %s; nothing to rewrite. Rerun the same "
@@ -2823,7 +2889,8 @@ def _phase1_shots_finish(args, story_md, authored):
             print("  - %s" % v)
         os.replace(story_md, moved)
         rejected.append(moved)
-        rewrite = authored["prompt"] + "\n\n" + lib.shots_rewrite_block(violations, args.panels)
+        rewrite = authored["prompt"] + "\n\n" + lib.shots_rewrite_block(violations, args.panels,
+                                                                  allow_contact=getattr(args, "allow_contact", False))
         name = ("story_prompt.rewrite.txt" if attempt == 1
                 else "story_prompt.rewrite-%d.txt" % attempt)
         with open(os.path.join(story_dir, name), "w", encoding="utf-8") as f:
@@ -2845,7 +2912,8 @@ def _phase1_shots_finish(args, story_md, authored):
             print("Error: shots rewrite %d of %d failed; the rejected draft(s) are kept at %s"
                   % (attempt, lib.SHOTS_MAX_REWRITES, ", ".join(rejected)), file=sys.stderr)
             return rc
-        violations, advisories = _shots_check(lib, story_md, args.panels, members, repair=True)
+        violations, advisories = _shots_check(lib, story_md, args.panels, members, repair=True,
+                                              allow_contact=getattr(args, "allow_contact", False))
     if not args.no_review:
         with open(story_md) as f:
             content = f.read()
@@ -4962,7 +5030,8 @@ def _print_dry_run_plan(args):
                                  bool(getattr(args, "seed_image", None)),
                                  seconds=_clip_seconds(args),
                                  cast_block=getattr(args, "cast_block", None),
-                                 shots=getattr(args, "shots", False))
+                                 shots=getattr(args, "shots", False),
+                                    allow_contact=getattr(args, "allow_contact", False))
 
     print("=== DRY RUN: ltx-movie phase plan (story-id=%s) ===" % args.story_id)
     print()
@@ -5227,6 +5296,9 @@ def main(argv=None):
 
     _resolve_story_panels(args)
     rc = _resolve_shots(args)
+    if rc:
+        return rc
+    rc = _resolve_allow_contact(args)
     if rc:
         return rc
     rc = _resolve_casting(args)

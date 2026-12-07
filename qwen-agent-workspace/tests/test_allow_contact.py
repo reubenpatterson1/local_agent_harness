@@ -21,6 +21,9 @@ import character_lib  # noqa: E402
 import story_engine_testutil as seu  # noqa: E402
 import test_shots_mode as sm  # noqa: E402
 from test_shots_mode import lib_dir  # noqa: E402,F401
+import test_ltx_movie_shots_seed as sse  # noqa: E402
+from test_ltx_movie_shots_seed import clean_env  # noqa: E402,F401
+from test_ltx_movie_zimage_critic import DOC_ZIMAGE  # noqa: E402
 
 
 def _load(name, rel):
@@ -28,6 +31,7 @@ def _load(name, rel):
 
 
 se = _load("story_engine_for_allow_contact", "story_engine.py")
+movie = sse.movie
 
 CONTACT_LINE = ("ONE sentence naming BOTH characters of this shot by their referring phrases and the ONE "
                 "exchange between them during these")
@@ -228,3 +232,115 @@ def test_act7d_non_bool_plan_flag_stays_off(ws, story_env, monkeypatch, capsys):
     _rc, adv = se.recheck(ctx_on._replace(allow_contact=False), lambda *a: [])
     assert se.PLAN_ALLOW_CONTACT_NOTE not in capsys.readouterr().out
     assert seen and set(seen) == {False} and any(": S8 " in a for a in adv)
+
+
+NEEDS_SHOTS = ("Error: --allow-contact needs --shots: it lifts the shots-mode rule that two people never touch on "
+               "screen\n")
+HELP_CONTACT = (
+    "with --shots: any two characters in a shot may touch on screen -- a strike that lands, a block, a grapple, a "
+    "hand-off -- in one shot with both in frame, instead of the default split into a shot of the one acting and a "
+    "shot of the one acted on; the S7 and S8 shot rules are not checked. A story planned with it keeps it on a "
+    "re-check (plan.json). Contact shots render less reliably. See "
+    "docs/superpowers/specs/2026-12-06-zimage-critic-and-allow-contact-design.md.")
+DOC_CONTACT = " ".join(
+    "Allow contact (the same spec): --allow-contact with --shots lets any two characters in a shot touch on screen, "
+    "both in frame: the planner, the panel writer, the legacy template, the cast block and the rewrite request say "
+    "so, and the S7 and S8 shot rules are not checked. plan.json records \"allow_contact\": true, and a re-check "
+    "of that story keeps contact on even without the flag.".split())
+HINT = "Hint: if this story was written with --allow-contact, pass --allow-contact again."
+
+
+def test_act7c_replan_without_the_flag_drops_contact(ws, clean_env):
+    story_dir = movie._story_paths("s1")["story_dir"]
+    os.makedirs(story_dir, exist_ok=True)
+    with open(os.path.join(story_dir, "plan.json"), "w", encoding="utf-8") as f:
+        json.dump({"mode": "shots", "allow_contact": True}, f)
+    assert "allow_contact" not in se.normalize_plan(seu.make_ctx(se, ws, mode="shots"), seu.plan_json("shots", 3))[0]
+    args = sse._parse("--shots", "--panels", "3")
+    args.allow_contact = False
+    assert movie._story_context(args).allow_contact is False
+
+
+def test_act8_resolve_and_help(clean_env, capsys):
+    assert movie.main(["n", "--story-id", "s1", "--dry-run", "--allow-contact"]) == 2
+    assert capsys.readouterr().err == NEEDS_SHOTS
+    assert movie._resolve_allow_contact(sse._parse("--shots", "--allow-contact")) == 0   # no --character needed
+    assert " ".join(movie.build_parser()._option_string_actions["--allow-contact"].help.split()) == HELP_CONTACT
+    doc = " ".join(movie.__doc__.split())
+    assert doc.index(DOC_ZIMAGE) < doc.index(DOC_CONTACT) < doc.index("Seed outpaint (docs/")
+
+
+def test_act9_legacy_template(monkeypatch):
+    on = movie.build_story_prompt("n", "s1", 4, shots=True, seconds="6", allow_contact=True)
+    for old, new in movie.SHOTS_CONTACT_REPLACEMENTS:
+        assert on.count(new.replace("{seconds}", "6")) == 1 and old.replace("{seconds}", "6") not in on
+    assert movie.build_story_prompt("n", "s1", 4, shots=True, seconds="6", allow_contact=False) == \
+        movie.build_story_prompt("n", "s1", 4, shots=True, seconds="6")
+    assert movie.build_story_prompt("n", "s1", 4, seconds="6", allow_contact=True) == \
+        movie.build_story_prompt("n", "s1", 4, seconds="6")
+    monkeypatch.setattr(movie, "STORY_PROMPT_TEMPLATE_SHOTS",
+                        movie.STORY_PROMPT_TEMPLATE_SHOTS.replace(movie.SHOTS_CONTACT_REPLACEMENTS[2][0], ""))
+    with pytest.raises(ValueError) as e:
+        movie.build_story_prompt("n", "s1", 4, shots=True, seconds="6", allow_contact=True)
+    assert str(e.value).startswith("the shots story template no longer has exactly one")
+
+
+def test_act10_ltx_movie_passes_the_flag(clean_env):
+    src = open(os.path.join(WS, "bin", "ltx-movie"), encoding="utf-8").read()
+    assert src.count('allow_contact=getattr(args, "allow_contact", False)') == 7
+    args = sse._parse("--shots", "--panels", "3")
+    args.allow_contact = True
+    assert movie._story_context(args).allow_contact is True
+
+
+def test_act10b_legacy_rerun_hint(tmp_path, capsys):
+    story = sm._variant("Motion: The ronin offers his open hand to the woman in grey.",
+                        "Motion: The ronin pushes the woman in grey behind him with his left arm.")
+    md = str(tmp_path / "story.md")
+    with open(md, "w", encoding="utf-8") as f:
+        f.write(story)
+    args = sse._parse("--shots", "--story-legacy", "--no-review")
+    args.panels = 3
+    args.cast_members = []
+    assert movie._phase1_shots_finish(args, md, None) == 2
+    assert capsys.readouterr().err.splitlines()[-1] == HINT
+    args.allow_contact = True
+    assert movie._phase1_shots_finish(args, md, None) != 2 and "Hint: if this story" not in capsys.readouterr().err
+    # a story that breaks only S5 never gets the hint
+    with open(md, "w", encoding="utf-8") as f:
+        f.write(sm._variant("Motion: The ronin offers his open hand to the woman in grey.",
+                            "Motion: The ronin raises his sword; he steps forward."))
+    args.allow_contact = False
+    assert movie._phase1_shots_finish(args, md, None) == 2
+    assert "Hint: if this story" not in capsys.readouterr().err
+    assert open(os.path.join(WS, "bin", "ltx-movie"), encoding="utf-8").read().count("ALLOW_CONTACT_RERUN_HINT") == 2
+
+
+def test_act10c_rewrite_path_passes_the_flag(tmp_path, monkeypatch, capsys):
+    """Both shots_violations and shots_rewrite_block see allow_contact in the legacy rewrite loop."""
+    lib = movie._character_lib()
+    seen = {"viol": [], "rewrite": []}
+    orig_v, orig_r = lib.shots_violations, lib.shots_rewrite_block
+    monkeypatch.setattr(lib, "shots_violations",
+                        lambda *a, **kw: seen["viol"].append(kw.get("allow_contact")) or orig_v(*a, **kw))
+    monkeypatch.setattr(lib, "shots_rewrite_block",
+                        lambda *a, **kw: seen["rewrite"].append(kw.get("allow_contact")) or orig_r(*a, **kw))
+    monkeypatch.setattr(movie, "_character_lib", lambda: lib)
+    bad = sm._variant("Motion: The ronin offers his open hand to the woman in grey.",
+                      "Motion: The ronin raises his sword; he steps forward.")
+    md = str(tmp_path / "story.md")
+    with open(md, "w", encoding="utf-8") as f:
+        f.write(bad)
+
+    def fake_agent(cmd, timeout, story_md):
+        with open(story_md, "w", encoding="utf-8") as f:
+            f.write(sm.SHOTS_OK)
+        return 0
+
+    monkeypatch.setattr(movie, "_run_story_agent", fake_agent)
+    args = sse._parse("--shots", "--story-legacy", "--no-review", "--allow-contact")
+    args.panels = 3
+    args.cast_members = []
+    authored = {"prompt": "P", "cmd": ["x", "y"], "timeout": 1, "before": None}
+    assert movie._phase1_shots_finish(args, md, authored) == 0
+    assert seen["rewrite"] == [True] and seen["viol"] and set(seen["viol"]) == {True}
