@@ -24,7 +24,7 @@ import character_dataset  # noqa: E402
 import character_lib  # noqa: E402
 import qwen_edit  # noqa: E402
 from test_location_dataset import QWEN_FAILURE, _FakeRunJobs  # noqa: E402
-from test_character_lib import CLV_CUSTOM, CLV_ITEMS, clv_write_registry  # noqa: E402
+from test_character_lib import CLV_CUSTOM, CLV_ITEMS, LORAS_TEXT, clv_write_registry  # noqa: E402
 
 TOOL_PATH = os.path.join(WS, "bin", "character")
 tool = importlib.machinery.SourceFileLoader("character_tool", TOOL_PATH).load_module()
@@ -1332,3 +1332,26 @@ def test_clv_t5_a_seed_create_with_custom_edit_loras(tmp_path, lib_dir, monkeypa
         assert json.load(f)["edit"]["loras"] == CLV_ITEMS[:2]
     text = qwen_edit.generator_text("qwen2511-q4", CLV_CUSTOM)
     assert "edit model: %s" % text in capsys.readouterr().out.splitlines()
+
+
+def test_clv_t7_a_refused_character_record_leaves_nothing_behind(tmp_path, lib_dir, monkeypatch, capsys):
+    real = qwen_edit.settings
+
+    def bad_settings(model_id, loras):
+        out = real(model_id, loras)
+        out["loras"] = [dict(item, bogus=1) for item in out["loras"]]
+        return out
+
+    bad = bad_settings("qwen21-q4", UNC)["loras"]
+    _Fakes(monkeypatch, face=[350, 100, 650, 500], describe=KYRA_DESCRIBE, scores=[9] * 25)
+    monkeypatch.setattr(qwen_edit, "settings", bad_settings)
+    assert tool.main(_kyra_seed_create(tmp_path, "--no-review")) == 2
+    assert capsys.readouterr().err.splitlines()[-1] == "Error: edit: " + LORAS_TEXT % (bad,)
+    assert not os.path.exists(os.path.join(lib_dir, "kyra"))
+    assert not os.path.exists(os.path.join(lib_dir, ".triggers"))
+    monkeypatch.setattr(qwen_edit, "settings", real)
+    _Fakes(monkeypatch, face=[350, 100, 650, 500], describe=KYRA_DESCRIBE, scores=[9] * 25)
+    assert tool.main(_kyra_seed_create(tmp_path, "--no-review")) == 0
+    assert character_lib.load_character("kyra")["trigger"] == "kyrawmn"
+    with open(os.path.join(lib_dir, ".triggers")) as f:
+        assert f.read() == "kyrawmn kyra\n"
