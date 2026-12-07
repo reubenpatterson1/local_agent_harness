@@ -353,7 +353,8 @@ def _restore_handlers(saved):
 
 
 def edit_with_critic(qe, model_id, loras, jobs, width, height, skill, work_dir, rounds=DEFAULT_ROUNDS, total=None,
-                     on_result=None, on_verdict=None, on_best=None, noun="job", tag="seed-edit", say=None, judge=None):
+                     on_result=None, on_verdict=None, on_best=None, noun="job", tag="seed-edit", say=None, judge=None,
+                     results0=None):
     """(results, failure) of round 0, exactly as qe.run_jobs returns them; between Qwen batches the VLM judges every
     ok output, the jobs scored below PASS_SCORE are re-edited with critic_seed seeds (at most rounds redo batches)
     and each job's output_path ends as its best-scored attempt (spec 2.4). on_result goes to the round-0 run_jobs
@@ -361,7 +362,9 @@ def edit_with_critic(qe, model_id, loras, jobs, width, height, skill, work_dir, 
     better redo attempt replaced output_path. qe is the caller's qwen_edit module; jobs are not changed. The run is
     appended to the critic log, CRITIC_DIR/CRITIC_LOG under work_dir (module docstring). judge(path, job), when
     given, replaces judge_image and returns the same verdict dict or raises the same errors (seed outpaint spec 2.4);
-    the log then holds no raw replies for it."""
+    the log then holds no raw replies for it. results0, when given, is round 0's results list already made by the
+    caller (zimage critic spec 2.2): run_jobs is not called for round 0, on_result is never called, and the returned
+    results are a copy of results0 with failure None."""
     import time
     say = _say if say is None else say
     total = len(jobs) if total is None else total
@@ -369,8 +372,11 @@ def edit_with_critic(qe, model_id, loras, jobs, width, height, skill, work_dir, 
     def plural(k):
         return noun if k == 1 else noun + "s"
 
-    results, failure = qe.run_jobs(model_id, loras, jobs, width, height, skill, work_dir, on_result=on_result,
-                                   noun=noun)
+    if results0 is None:
+        results, failure = qe.run_jobs(model_id, loras, jobs, width, height, skill, work_dir, on_result=on_result,
+                                       noun=noun)
+    else:
+        results, failure = [dict(r) for r in results0], None
     if failure is not None:
         say("critic: not run; the %s batch failed" % noun)
         return results, failure

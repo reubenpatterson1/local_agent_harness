@@ -154,6 +154,10 @@ options:
                         N,M...'s stills and clips (and movie.mp4) aside into
                         <story>/redo/<stamp>-<pid>/ and re-render only those
                         panels; every other panel is reused
+  --allow-contact       with --shots: any two characters in a shot may touch on screen
+                        -- a strike that lands, a block, a grapple, a hand-off
+                        -- in one shot with both in frame; the S7 and S8 shot
+                        rules are not checked
   --story-model STORY_MODEL
                         model name to declare to bin/qwen-agent's --model for
                         Phase 1 story generation; must match whatever the

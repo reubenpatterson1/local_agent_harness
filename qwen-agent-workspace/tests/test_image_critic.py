@@ -16,6 +16,7 @@ import glob
 import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import random
@@ -1348,3 +1349,56 @@ def test_icl_i3_an_unencodable_field_turns_the_log_off_once(tmp_path):
     clog.write("vlm", action="up", detail="fine")
     assert len(said) == 1 and said[0].startswith("critic: warning: cannot write the critic log %s (TypeError: " % path)
     assert clog.dead and not os.path.exists(path)
+
+
+# --- ZCT1-ZCT4 (zimage critic spec 2.2): results0, a caller-made round 0 ---------------------------------------
+def _r0(jobs, statuses):
+    return [{"n": j["n"], "output_path": j["output_path"], "status": s, "seconds": None}
+            for j, s in zip(jobs, statuses)]
+
+
+def _write_img(job):
+    with open(job["output_path"], "wb") as f:
+        f.write(b"img:%d" % job["n"])
+
+
+def test_zct1_results0_skips_round_zero(env):
+    jobs = env.jobs(3)
+    for j in jobs:
+        _write_img(j)
+        env.cd.replies[j["output_path"]] = [verdict(9)]
+    results0 = _r0(jobs, ["ok"] * 3)
+    got = env.run(jobs, results0=results0)
+    assert env.qe.calls == [] and env.results == []
+    assert got == (results0, None) and got[0] is not results0
+    assert [env.block(n)["status"] for n in (1, 2, 3)] == ["passed"] * 3
+
+
+def test_zct2_results0_failed_and_blocked_are_not_judged_and_redo_runs(env):
+    jobs = env.jobs(3)
+    job1 = jobs[0]
+    _write_img(job1)
+    env.cd.replies[job1["output_path"]] = [verdict(3, ["fused hand"])]
+    env.cd.replies[env.attempt(job1, 1)] = [verdict(8)]
+    env.run(jobs, results0=_r0(jobs, ["ok", "blocked", "failed"]))
+    assert [[j["n"] for j in c["jobs"]] for c in env.qe.calls] == [[1]]
+    assert env.qe.calls[0]["jobs"][0]["seed"] == ic.critic_seed(11, 1, 1)
+    assert env.qe.calls[0]["on_result"] is False
+    judged = [e[1] for e in env.log if e[0] == "vlm_call"]
+    assert jobs[1]["output_path"] not in judged and jobs[2]["output_path"] not in judged
+    assert env.block(1)["status"] == "passed" and [n for n, _b in env.verdicts if n != 1] == []
+    assert env.bests == [(1, job1["output_path"])]
+
+
+def test_zct3_results0_without_ok_does_not_start_the_vlm(env, capsys):
+    jobs = env.jobs(2)
+    results0 = _r0(jobs, ["failed", "failed"])
+    got = env.run(jobs, results0=results0)
+    assert "critic: not run; no job produced an image" in _lines(capsys)
+    assert not [e for e in env.log if e[0] == "restore_story_server"]
+    assert got == (results0, None) and got[0] is not results0
+
+
+def test_zct4_signature():
+    params = inspect.signature(ic.edit_with_critic).parameters
+    assert list(params)[-1] == "results0" and params["results0"].default is None

@@ -42,8 +42,7 @@ NO_STILLS_LORA = ("Error: --stills-lora cannot be combined with --qwen-stills-mo
 MUST_BE = "Error: --qwen-stills-model must be one of qwen21-q4, qwen21-q8, qwen21-bf16\n"
 REFUSED = ("Error: --qwen-stills-model %s is refused: Qwen-Image-Edit-2511 only edits a picture it is given and cannot "
            "make a still from text alone; choose qwen21-q4, qwen21-q8 or qwen21-bf16\n")
-CRITIC_NEEDS = ("Error: --critic needs --shots with --seed-image and a Qwen --seed-edit-model ID, or --shots with "
-                "--qwen-stills-model ID: the image critic judges Qwen stills only\n")
+CRITIC_NEEDS = "Error: --critic needs --shots: the image critic judges the shots stills\n"
 DRY = ("Would render every panel's still with %s at 1408x896, seed 0, in one Qwen child: text to image with no "
        "reference picture, each panel from its own Image: text (and the Style: text) in story.md, screened with "
        "content safety (skill ltx_movie_qwen_stills), written to %s and recorded in %s. Z-Image and its stills LoRAs "
@@ -58,10 +57,13 @@ HELP = {
         "non-commercial Qwen Research License. See docs/superpowers/specs/2026-11-28-qwen-shots-stills-design.md."),
     "--qwen-stills-lora": ("with --qwen-stills-model ID: a registry LoRA of the Qwen-Image-2.1 family, 0 < SCALE <= 2 "
                            "(repeatable); none listed means no LoRA"),
-    "--critic": ("with --shots and either --seed-image with a Qwen --seed-edit-model ID or --qwen-stills-model ID: "
-                 "the local VLM (bin/story-server mlx-vision) judges every panel's Qwen still for broken bodies "
-                 "between Qwen batches and redoes the failures with new seeds; the best attempt is kept and flagged "
-                 "when none passes. See docs/superpowers/specs/2026-11-27-image-critic-design.md.")}
+    "--critic": ("with --shots: the local VLM (bin/story-server mlx-vision) judges every panel's still for broken "
+                 "bodies and redoes the failures with new seeds, between the stills batches: the Qwen edits of the "
+                 "seed (--seed-image with a Qwen --seed-edit-model ID), the Qwen-Image-2.1 stills "
+                 "(--qwen-stills-model ID) or the Z-Image stills (otherwise; panel 1 of --seed-edit-model as-is is "
+                 "the seed and is not judged, nor are the --cast-refs-model panels); the best attempt is kept and "
+                 "flagged when none passes. See docs/superpowers/specs/2026-11-27-image-critic-design.md and "
+                 "2026-12-06-zimage-critic-and-allow-contact-design.md.")}
 DOC_PARAGRAPH = (
     "Qwen stills (docs/superpowers/specs/2026-11-28-qwen-shots-stills-design.md): in shots mode without --seed-image, "
     "--qwen-stills-model ID (a Qwen-Image-2.1 model) renders every panel's still instead of Z-Image, text to image "
@@ -405,7 +407,10 @@ def test_qst9_the_critic_on_qwen_stills(clean_env, monkeypatch, capsys):
     args.seed_edit, args.seed_context, args.qwen_stills = None, None, {"qwen_model": "qwen21-q4", "loras": []}
     assert movie._resolve_critic(args) == 0
     args.qwen_stills = None
+    assert movie._resolve_critic(args) == 0
+    args.shots = False
     assert movie._resolve_critic(args) == 2 and capsys.readouterr().err == CRITIC_NEEDS
+    args.shots = True
     fake = sse._ColourQwenEdit()
     cd, _popens = sse._critic_fakes(monkeypatch, fake)
     story_dir = sse._write_story(tmp)

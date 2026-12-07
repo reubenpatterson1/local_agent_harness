@@ -155,6 +155,9 @@ def build_parser():
                         metavar="WORD",
                         help="a catalog stills LoRA's trigger (repeatable, from bin/ltx-movie): "
                              "prefixed to every generated panel's prompt that lacks it")
+    parser.add_argument("--panel-seed", dest="panel_seed", action="append", default=None, metavar="N=SEED",
+                        help="render panel N with SEED instead of its --seed seed (repeatable; N must be selected "
+                             "by --only); bin/ltx-movie's image critic renders a failing still again with it")
     return parser
 
 
@@ -232,6 +235,26 @@ def _panel_seed(base_seed, index, grounded):
     return base_seed if grounded else base_seed + index
 
 
+def _parse_panel_seeds(specs, selected):
+    """({panel: seed}, None) of the --panel-seed N=SEED values, or (None, the Error: text) for the first bad one
+    (zimage critic spec 2.3). N is a panel number >= 1 selected by --only, SEED an integer >= 0; a panel at most
+    once."""
+    seeds = {}
+    for spec in specs or []:
+        n_text, sep, seed_text = spec.partition("=")
+        if not (sep and n_text.isascii() and n_text.isdigit() and seed_text.isascii() and seed_text.isdigit()
+                and int(n_text) >= 1):
+            return None, ("Error: --panel-seed must be N=SEED with a panel number N >= 1 and an integer SEED >= 0, "
+                          "got %r" % spec)
+        n = int(n_text)
+        if n not in selected:
+            return None, "Error: --panel-seed panel %d is not selected by --only" % n
+        if n in seeds:
+            return None, "Error: --panel-seed gives panel %d twice" % n
+        seeds[n] = int(seed_text)
+    return seeds, None
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -271,6 +294,11 @@ def main(argv=None):
         if not panels[i - 1]["image"].strip():
             print("Error: panel %d has no Image: field" % i, file=sys.stderr)
             return 2
+
+    panel_seeds, error = _parse_panel_seeds(args.panel_seed, selected_indices)
+    if error is not None:
+        print(error, file=sys.stderr)
+        return 2
 
     if args.seed_image is not None and not os.path.isfile(args.seed_image):
         print("Error: --seed-image not found: %s" % args.seed_image, file=sys.stderr)
@@ -437,7 +465,7 @@ def main(argv=None):
                 print("%d | %s | seed: %s" % (i, out_paths[i], args.seed_image))
             elif grounded:
                 print("%d | %s | rng %d | +style | %r"
-                      % (i, out_paths[i], _panel_seed(args.seed, i, grounded),
+                      % (i, out_paths[i], panel_seeds.get(i, _panel_seed(args.seed, i, grounded)),
                          (plans[i][0] if i in plans
                           else _compose_prompt(panels[i - 1]["image"], style))[:100]))
             else:
@@ -463,7 +491,7 @@ def main(argv=None):
         prompt = _compose_prompt(panels[i - 1]["image"], style)
         if i in plans:
             prompt = plans[i][0]
-        seed_used = _panel_seed(args.seed, i, grounded)
+        seed_used = panel_seeds.get(i, _panel_seed(args.seed, i, grounded))
         path = out_paths[i]
         lora_kwargs = ({"loras": [(l["path"], l["strength"]) for l in plans[i][1]]}
                        if i in plans and plans[i][1] else {})

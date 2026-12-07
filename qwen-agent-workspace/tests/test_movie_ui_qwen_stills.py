@@ -33,8 +33,8 @@ UNC = [{"id": "uncensored", "scale": 1.0}]
 QS = dict(mode="shots", qwen_stills_model="qwen21-q4", qwen_stills_loras=[{"id": "uncensored", "scale": 1.0}])
 RULE_8 = ("stills LoRAs do not apply to Qwen stills: every panel's still is a Qwen-Image-2.1 picture made from its "
           "Image: text")
-RULE_12F = ("the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode with a "
-            "Qwen stills model")
+RULE_12F = ("the image critic needs shots mode with a seed image and a Qwen seed edit model, or shots mode "
+            "without a seed image")
 QWEN21_ONLY = ("qwen stills model must be qwen21-q4, qwen21-q8 or qwen21-bf16: Qwen-Image-Edit-2511 cannot make a "
                "still from text alone")
 NO_SEED = ("a qwen stills model cannot be combined with a seed image: with a seed, the seed edit model chooses the "
@@ -103,7 +103,7 @@ def test_qst16_v1(v1_env):
     assert uss._errors(v1_env, seed_upload=uss.UP, seed_edit_model="qwen21-q4", **QS) == [NO_SEED]
     assert uss._errors(v1_env, extra_refs=[{"upload_id": uss.UP, "caption": None}], no_low_ram=True, **QS) == [
         "extra references need a seed image and a Qwen seed edit model (not as-is)"]
-    assert uss._errors(v1_env, mode="shots", critic=True) == [RULE_12F]
+    assert uss._errors(v1_env, mode="shots", critic=True) == []
     assert uss._errors(v1_env, seed_upload=uss.UP, mode="chained", seed_edit_model="qwen21-q4", critic=True) == [
         RULE_12F]
     assert uss._errors(v1_env, seed_edit_model="qwen21-q4") == ["a seed edit model needs a seed image"]
