@@ -14,7 +14,10 @@ character.json's edit key (qwen_edit.run_jobs; the qwenedit child for qwen2511-b
 docs/superpowers/specs/2026-11-03-qwen-edit-models-design.md); descriptor datasets are
 Z-Image text2img (zimage), or, when character.json has an edit key (a descriptor character created
 with --qwen-model, a Qwen-Image-2.1 model), one Qwen text-to-image reference still char_01 and 23
-Qwen edits of it (docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md).
+Qwen edits of it (docs/superpowers/specs/2026-11-28-qwen-character-location-engine-design.md). Reference images
+(docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md): character.json's references join
+every Qwen edit after its own picture, and a descriptor character with references gets char_01 as a Qwen edit of
+them.
 
 The prompts, VARIANTS and the VLM helpers below are copied verbatim from the spike tool
 generated/charlora/tools/make_dataset_seed.py (spec 4.1). CHARACTER_MFLUX_TRAIN is test
@@ -918,6 +921,19 @@ def _dataset_plan(descriptor):
 REFERENCE_ATTEMPTS = 3
 TEXT_SKILL = "character_qwen_text"      # content_safety's skill label of the reference still
 
+# Reference images (docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md, 3.5).
+REFS_DIR = "references"
+CHARACTER_REFS_USE_ONE = (". Show it on or with this person exactly as it is named: worn, carried, or as part of how "
+                          "they look.")
+CHARACTER_REFS_USE_MANY = (". Show each of them on or with this person exactly as it is named: worn, carried, or as "
+                           "part of how they look.")
+REFS_REGENERATE_ERROR = ("--regenerate takes no --extra-ref: a character keeps the reference images it was created "
+                         "with (the references key of character.json); create a new character for other reference "
+                         "images")
+REFS_ZIMAGE_ERROR = ("--extra-ref needs a Qwen edit model: give --seed-image (any --qwen-model but qwen2511-q4), or "
+                     "--descriptor with --qwen-model qwen21-q4, qwen21-q8 or qwen21-bf16; the Z-Image engine takes no "
+                     "reference images")
+
 
 def reference_seed(seed, attempt):
     """The seed of char_01 attempt `attempt` (1-based) on the Qwen descriptor path: the character seed first, then
@@ -933,6 +949,52 @@ def reference_prompt(descriptor):
     studio), the descriptor dataset's still 1 prompt."""
     shot, pose, setting = VARIANTS[0]
     return gen_prompt(shot, pose, setting, descriptor)
+
+
+def refs_prompt(prompt, refs, first):
+    """prompt, one space, the reference sentence (numbered from first + 1) and its ending when refs (character.json
+    references items) is non-empty; prompt itself otherwise (reference images spec 3.0 Decision 3)."""
+    if not refs:
+        return prompt
+    return "%s %s%s" % (prompt, qwen_edit.reference_sentence([r["caption"] for r in refs], first),
+                        CHARACTER_REFS_USE_ONE if len(refs) == 1 else CHARACTER_REFS_USE_MANY)
+
+
+def ref_paths(data):
+    """The absolute paths of a character's reference images, in order ([] without the references key)."""
+    char_dir = character_lib.character_dir(data["name"])
+    return [os.path.join(char_dir, r["file"]) for r in data.get("references") or []]
+
+
+def resolve_extra_refs(values):
+    """(refs, None) or (None, error) for bin/character create's --extra-ref values: one {"path", "caption",
+    "sha256"} per value, in order (sha256 of the file bytes)."""
+    import ltx_image_fit
+    if len(values) > qwen_edit.lib.EXTRA_REFS_MAX:
+        return None, "--extra-ref is given %d times; at most 9 reference images are allowed" % len(values)
+    refs, seen = [], {}
+    for value in values:
+        try:
+            path, caption = qwen_edit.split_extra_ref(value)
+        except qwen_edit.SelectionError as e:
+            return None, str(e)
+        try:
+            ltx_image_fit.load_oriented_rgb(path)
+        except Exception as e:
+            return None, "--extra-ref %s: cannot read it as an image (%s: %s)" % (value, type(e).__name__, e)
+        digest = _sha256(path)
+        if digest in seen:
+            return None, ("--extra-ref %s and %s are the same image bytes; give each reference image once"
+                          % (seen[digest], value))
+        seen[digest] = value
+        refs.append({"path": os.path.abspath(path), "caption": caption, "sha256": digest})
+    return refs, None
+
+
+def _refs_line(items):
+    """The printed list of reference images: references/ref_01.png ("caption"); references/ref_02.png (no caption)."""
+    return "; ".join('%s ("%s")' % (r["file"], r["caption"]) if r["caption"] else "%s (no caption)" % r["file"]
+                     for r in items)
 
 
 def _with_story_server_stopped(min_gib, work):
@@ -970,20 +1032,31 @@ def _qwen_reference(data, char_dir, stills_dir, json_path):
     jobs, each with the story server stopped, each kept only when its file exists (not blocked) and its VLM self-check
     scores at least MIN_SCORE. Returns the attempt records; raises DatasetError after the last failure."""
     edit_model, edit_loras = qwen_edit.selection_of(data["edit"])
-    floor = qwen_edit.memory_floor(edit_model)
+    paths = ref_paths(data)
+    floor = qwen_edit.memory_floor(edit_model, max(1, len(paths)))
     png = os.path.join(stills_dir, "char_01.png")
-    prompt = reference_prompt(data["descriptor"])
+    prompt = refs_prompt(reference_prompt(data["descriptor"]), data.get("references") or [], 0)
     attempts = []
     for attempt in range(1, REFERENCE_ATTEMPTS + 1):
         seed = reference_seed(data["seed"], attempt)
         step = "reference" if attempt == 1 else "reference-%d" % attempt
-        spec = {"jobs": [{"prompt": prompt, "output_path": png, "seed": seed, "width": WIDTH, "height": HEIGHT}],
-                "edit": {"qwen_model": edit_model, "loras": edit_loras}, "skill": TEXT_SKILL}
+        if paths:
+            spec = {"image": paths[0], "jobs": [{"prompt": prompt, "output_path": png, "seed": seed, "width": WIDTH,
+                                                 "height": HEIGHT, "images": list(paths)}],
+                    "edit": {"qwen_model": edit_model, "loras": edit_loras}, "skill": TEXT_SKILL}
+        else:
+            spec = {"jobs": [{"prompt": prompt, "output_path": png, "seed": seed, "width": WIDTH, "height": HEIGHT}],
+                    "edit": {"qwen_model": edit_model, "loras": edit_loras}, "skill": TEXT_SKILL}
         with contextlib.suppress(FileNotFoundError):
             os.remove(png)                       # a blocked job writes no file; the old one must not be scored
-        print("=== reference: char_01 attempt %d of %d (Qwen text-to-image, seed %d) ==="
-              % (attempt, REFERENCE_ATTEMPTS, seed), flush=True)
-        _with_story_server_stopped(floor, lambda: run_text_child(spec, char_dir, step))
+        if paths:
+            print("=== reference: char_01 attempt %d of %d (Qwen edit of the reference images, seed %d) ==="
+                  % (attempt, REFERENCE_ATTEMPTS, seed), flush=True)
+            _with_story_server_stopped(floor, lambda: run_edit_child(spec, char_dir, step))
+        else:
+            print("=== reference: char_01 attempt %d of %d (Qwen text-to-image, seed %d) ==="
+                  % (attempt, REFERENCE_ATTEMPTS, seed), flush=True)
+            _with_story_server_stopped(floor, lambda: run_text_child(spec, char_dir, step))
         if os.path.isfile(png):
             check, unparseable = score_still(png, png)
             score = check["identity_score"]
@@ -1027,15 +1100,20 @@ def _generate_edits(data, plan, char_dir, stills_dir, review, source):
     child; with review, edit the EDIT_PREVIEW entries first, write dataset/preview_sheet.jpg and wait for
     Enter."""
     edit_model, edit_loras = qwen_edit.selection_of(data["edit"])
+    paths = ref_paths(data)
 
     def spec_for(entries):
+        jobs = [{"prompt": e["prompt"],
+                 "output_path": os.path.join(stills_dir, "char_%02d.png" % e["n"]),
+                 "seed": data["seed"], "width": WIDTH, "height": HEIGHT}
+                for e in entries]
+        if paths:
+            for job in jobs:
+                job["images"] = [source] + paths
         return {"image": source, "model": EDIT_MODEL,
                 "lora_repo": EDIT_LORA_REPO, "lora_file": EDIT_LORA_FILE, "steps": EDIT_STEPS,
                 "true_cfg": EDIT_TRUE_CFG, "edit": {"qwen_model": edit_model, "loras": edit_loras},
-                "jobs": [{"prompt": e["prompt"],
-                          "output_path": os.path.join(stills_dir, "char_%02d.png" % e["n"]),
-                          "seed": data["seed"], "width": WIDTH, "height": HEIGHT}
-                         for e in entries]}
+                "jobs": jobs}
 
     if not review:
         print("=== edit: %d stills ===" % len(plan), flush=True)
@@ -1089,6 +1167,10 @@ def _build_dataset(data, face_height, review=False):
             jobs.append(job)
         spec = {"jobs": jobs, "loras": None}
 
+    refs = data.get("references") or []
+    if refs and (seed_mode or qwen_text):
+        plan = [dict(e, prompt=refs_prompt(e["prompt"], refs, 1)) for e in plan]
+
     print("=== generate ===")
     reference_attempts = None
     if qwen_text:
@@ -1102,8 +1184,8 @@ def _build_dataset(data, face_height, review=False):
         else:
             run_zimage_child(spec, char_dir, "generate")
 
-    _with_story_server_stopped(qwen_edit.memory_floor(data["edit"]["qwen_model"]["id"]) if seed_mode or qwen_text
-                               else GENERATE_MIN_AVAIL_GIB, work)
+    _with_story_server_stopped(qwen_edit.memory_floor(data["edit"]["qwen_model"]["id"], 1 + len(refs))
+                               if seed_mode or qwen_text else GENERATE_MIN_AVAIL_GIB, work)
 
     ref_n = 0 if seed_mode else 1
     ref_png = os.path.join(stills_dir, "char_%02d.png" % ref_n)
@@ -1115,7 +1197,7 @@ def _build_dataset(data, face_height, review=False):
     print("=== score ===")
     gen_prompts = {entry["n"]: entry["prompt"] for entry in plan}
     if qwen_text:
-        gen_prompts[1] = reference_prompt(data["descriptor"])
+        gen_prompts[1] = refs_prompt(reference_prompt(data["descriptor"]), refs, 0)
     score_ns = ([0] if seed_mode else [1] if qwen_text else []) + sorted(entry["n"] for entry in plan)
     items = []
     for n in score_ns:
@@ -1156,6 +1238,8 @@ def _build_dataset(data, face_height, review=False):
                               if seed_mode or qwen_text else "Z-Image")}
     if seed_mode or qwen_text:
         manifest["edit"] = data["edit"]
+    if refs:
+        manifest["references"] = refs
     if qwen_text:
         manifest["reference_attempts"] = reference_attempts
     manifest["items"] = items
@@ -1236,7 +1320,10 @@ def create(args):
     json_path = character_lib.character_json_path(name)
     data = None
     qwen_args = (getattr(args, "qwen_model", None), getattr(args, "lora", None))
+    extra_values = list(getattr(args, "extra_ref", None) or [])
     if args.regenerate:
+        if extra_values:
+            return _error(REFS_REGENERATE_ERROR)
         if (any(v is not None for v in (args.phrase, args.seed_image, args.descriptor,
                                         args.class_noun, args.trigger))
                 or args.force):
@@ -1349,6 +1436,33 @@ def create(args):
         if problem:
             return _error(problem)
 
+    refs = []
+    if extra_values and not args.regenerate:
+        if not (seed_mode or qwen_text):
+            return _error(REFS_ZIMAGE_ERROR)
+        refs, problem = resolve_extra_refs(extra_values)
+        if problem is None:
+            problem = qwen_edit.extra_refs_cap_problem(edit_model, len(refs))
+        if problem is None:
+            memory = qwen_edit.reference_memory_problem(edit_model, 1 + len(refs))
+            problem = None if memory is None else "--extra-ref: " + memory
+        if problem is not None:
+            return _error(problem)
+    if args.regenerate and data.get("references"):
+        paths = ref_paths(data)
+        missing = [p for p in paths if not os.path.isfile(p)]
+        if missing:
+            return _error("reference image %s of %s is missing; Regenerate reuses the reference images a character "
+                          "was created with, so restore the file or create a new character" % (missing[0], name))
+        cap = qwen_edit.max_references(edit_model)
+        if 1 + len(paths) > cap:
+            return _error("character %s has %d reference images, so each edit takes %d pictures, but %s takes at most "
+                          "%d; choose a qwen21 model (up to 9 reference images) or qwen2511-bf16 (up to 2)"
+                          % (name, len(paths), 1 + len(paths), qwen_edit.label(edit_model), cap))
+        memory = qwen_edit.reference_memory_problem(edit_model, 1 + len(paths))
+        if memory is not None:
+            return _error("--extra-ref: " + memory)
+
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(library_lock())
@@ -1386,6 +1500,8 @@ def create(args):
                 print("edit model: %s" % qwen_edit.generator_text(edit_model, edit_loras))
             elif qwen_text:
                 print("image engine: %s" % qwen_edit.generator_text(edit_model, edit_loras))
+            if data.get("references"):
+                print("reference images: %s" % _refs_line(data["references"]))
             return _regenerate(data, review)
 
         fh = raw = cls_vlm = box = None
@@ -1415,6 +1531,10 @@ def create(args):
         for sub in ("stills", "captions", "videos"):
             os.makedirs(os.path.join(char_dir, "dataset", sub), exist_ok=True)
         os.makedirs(os.path.join(char_dir, "logs"), exist_ok=True)
+        for k, ref in enumerate(refs, start=1):
+            os.makedirs(os.path.join(char_dir, REFS_DIR), exist_ok=True)
+            ltx_image_fit.load_oriented_rgb(ref["path"]).save(
+                os.path.join(char_dir, REFS_DIR, "ref_%02d.png" % k), format="PNG")
         if seed_path is not None:
             ltx_image_fit.load_oriented_rgb(seed_path).save(os.path.join(char_dir, "seed.png"),
                                                             format="PNG")
@@ -1437,11 +1557,16 @@ def create(args):
                 "stills_skip_reason": None}
         if seed_path is not None or qwen_text:
             data["edit"] = qwen_edit.settings(edit_model, edit_loras)
+        if refs:
+            data["references"] = [{"file": "references/ref_%02d.png" % k, "caption": r["caption"],
+                                   "sha256": r["sha256"]} for k, r in enumerate(refs, start=1)]
         character_lib.write_character(data)
         if seed_path is not None:
             print("edit model: %s" % qwen_edit.generator_text(edit_model, edit_loras))
         elif qwen_text:
             print("image engine: %s" % qwen_edit.generator_text(edit_model, edit_loras))
+        if refs:
+            print("reference images: %s" % _refs_line(data["references"]))
         return build_dataset(data, fh, review)
 
 
@@ -1959,8 +2084,11 @@ def run_edit_child(spec, char_dir, step):
     report_path = stem + ".report.json"
     with open(spec_path, "w", encoding="utf-8") as f:
         json.dump(dict(spec, report_path=report_path), f, indent=2)
+    images = [job.get("images") or [] for job in spec["jobs"]]
+    timeout = (EDIT_CHILD_TIMEOUT_S if not any(images)
+               else max(EDIT_CHILD_TIMEOUT_S, qwen_edit.jobs_timeout([{"sources": i} for i in images])))
     rc = run_logged([sys.executable, os.path.join(WS, "character_dataset.py"), "qwenedit",
-                     "--spec", spec_path], log, WS, dict(os.environ), EDIT_CHILD_TIMEOUT_S)
+                     "--spec", spec_path], log, WS, dict(os.environ), timeout)
     if rc != 0:
         error = DatasetError("Qwen-Image-Edit child process exited %d; log: %s" % (rc, log))
         error.log_path = log
@@ -1977,6 +2105,9 @@ def _run_registry_edit(spec, edit, char_dir, step):
     jobs = [{"n": i, "seed": job["seed"], "prompt": job["prompt"], "source": job.get("image", spec["image"]),
              "stage_path": os.path.splitext(job["output_path"])[0] + ".pending.png",
              "output_path": job["output_path"]} for i, job in enumerate(spec["jobs"], 1)]
+    for job, item in zip(jobs, spec["jobs"]):
+        if item.get("images"):
+            job["sources"] = list(item["images"])
     print("Running: %s edit of %d stills; log: %s" % (qwen_edit.label(edit["qwen_model"]), len(jobs), log))
     sys.stdout.flush()
     try:

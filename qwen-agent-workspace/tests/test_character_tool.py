@@ -11,6 +11,7 @@ import hashlib
 import importlib.machinery
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -1272,7 +1273,7 @@ def test_qclt27_the_descriptor_qwen_help(lib_dir):
     proc = subprocess.run([sys.executable, TOOL_PATH, "create", "--help"], capture_output=True, text=True,
                           timeout=60)
     assert proc.returncode == 0, proc.stderr
-    text = " ".join(proc.stdout.split())
+    text = re.sub(r"(?<=\w)- (?=\w)", "-", " ".join(proc.stdout.split()))
     assert ("descriptor characters: a Qwen-Image-2.1 model (qwen21-q4, qwen21-q8, qwen21-bf16) draws the reference "
             "still and edits it instead of Z-Image") in text
     assert "[--trigger WORD] [--seed N] [--qwen-model ID] [--lora ID=SCALE ...]" in tool.__doc__
