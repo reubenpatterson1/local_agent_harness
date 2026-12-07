@@ -907,12 +907,6 @@ def create(args):
         else:
             trigger = location_lib.auto_trigger(name, description,
                                                 set(location_lib.all_triggers()))
-        subs = ["stills", "captions", "videos", "logs"] + (["photos"] if photos else [])
-        for sub in subs:
-            os.makedirs(os.path.join(loc_dir, sub), exist_ok=True)
-        for k, (_path, img, _sha) in enumerate(photos, start=1):
-            img.save(photo_copy_path(loc_dir, k), format="PNG")
-        location_lib.register_trigger(trigger, name)
         data = {"schema_version": location_lib.SCHEMA_VERSION, "name": name, "trigger": trigger,
                 "description": description, "source": "photos" if photos else "text",
                 "photos": [{"path": path, "sha256": sha} for path, _img, sha in photos],
@@ -921,6 +915,18 @@ def create(args):
                 "stills_skip_reason": None, "strength": None}
         if photos or qwen_text:
             data["edit"] = qwen_edit.settings(edit_model, edit_loras)
+        try:
+            # Validated before anything is written: a refused record leaves no directory and no registered
+            # trigger (custom LoRA validator spec V6).
+            location_lib.validate_location(data)
+        except location_lib.LocationError as e:
+            return _error(e)
+        subs = ["stills", "captions", "videos", "logs"] + (["photos"] if photos else [])
+        for sub in subs:
+            os.makedirs(os.path.join(loc_dir, sub), exist_ok=True)
+        for k, (_path, img, _sha) in enumerate(photos, start=1):
+            img.save(photo_copy_path(loc_dir, k), format="PNG")
+        location_lib.register_trigger(trigger, name)
         location_lib.write_location(data)
         if photos and len(photos) < location_lib.TOTAL_STILLS:
             print("edit model: %s" % qwen_edit.generator_text(edit_model, edit_loras))

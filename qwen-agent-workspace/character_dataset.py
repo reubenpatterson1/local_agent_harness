@@ -1411,6 +1411,22 @@ def create(args):
             name, cls, character_lib.registered_triggers(), avoid=phrase.split())
         if args.trigger is not None and trigger == cls:
             return _error("trigger %s must not be a word of the phrase or the class noun" % trigger)
+        data = {"schema_version": character_lib.SCHEMA_VERSION, "name": name, "trigger": trigger,
+                "class_noun": cls, "referring_phrase": phrase, "descriptor": descriptor,
+                "seed": seed,
+                "source": ({"type": "seed_image", "path": seed_path} if seed_path is not None
+                           else {"type": "descriptor"}),
+                "strength": None, "status": "dataset", "created_at": character_lib.utc_now(),
+                "dataset": None, "loras": {"video": None, "stills": None},
+                "stills_skip_reason": None}
+        if seed_path is not None or qwen_text:
+            data["edit"] = qwen_edit.settings(edit_model, edit_loras)
+        try:
+            # Validated before anything is written: a refused record leaves no directory and no registered
+            # trigger (custom LoRA validator spec V6).
+            character_lib.validate_character(data)
+        except character_lib.CharacterError as e:
+            return _error(e)
 
         for sub in ("stills", "captions", "videos"):
             os.makedirs(os.path.join(char_dir, "dataset", sub), exist_ok=True)
@@ -1427,16 +1443,6 @@ def create(args):
                     json.dump({"class_noun": cls_vlm, "descriptor": descriptor, "raw": raw}, f,
                               indent=2)
         character_lib.register_trigger(trigger, name)
-        data = {"schema_version": character_lib.SCHEMA_VERSION, "name": name, "trigger": trigger,
-                "class_noun": cls, "referring_phrase": phrase, "descriptor": descriptor,
-                "seed": seed,
-                "source": ({"type": "seed_image", "path": seed_path} if seed_path is not None
-                           else {"type": "descriptor"}),
-                "strength": None, "status": "dataset", "created_at": character_lib.utc_now(),
-                "dataset": None, "loras": {"video": None, "stills": None},
-                "stills_skip_reason": None}
-        if seed_path is not None or qwen_text:
-            data["edit"] = qwen_edit.settings(edit_model, edit_loras)
         character_lib.write_character(data)
         if seed_path is not None:
             print("edit model: %s" % qwen_edit.generator_text(edit_model, edit_loras))
