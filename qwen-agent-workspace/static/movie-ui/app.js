@@ -949,6 +949,8 @@
     part(box, "summary").textContent = "checking and queueing " + sent.length + " seeds…";
     try {
       const res = await api("POST", box.endpoint, request);
+      // A 409 without per-seed results (a refused request, e.g. an old release tool) is shown like a 400.
+      if (res.status === 409 && !(res.data && res.data.seeds)) { res.status = 400; }
       if (res.status === 201 || (res.status === 409 && res.data && res.data.seeds)) {
         sent.forEach(function (row, i) {
           const seed = res.data.seeds[i];
@@ -967,7 +969,7 @@
         } else {
           part(box, "summary").textContent = "nothing was queued";
         }
-      } else if (res.status === 400 || res.status === 409) {
+      } else if (res.status === 400) {
         part(box, "summary").textContent = folderError(res);
         part(box, "queue").disabled = false;
       } else {

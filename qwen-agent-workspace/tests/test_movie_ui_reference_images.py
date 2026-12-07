@@ -400,7 +400,8 @@ def test_rit_rf5_seed_folder_preview_skips_the_probe(env, monkeypatch):
 def test_rit_folder_queue_409_without_seeds_shows_the_error():
     _static, _html, js = _page()
     body = _function(js, "  async function queueFolder(box) {")
+    guard = "if (res.status === 409 && !(res.data && res.data.seeds)) { res.status = 400; }"
+    assert guard in body
     assert "if (res.status === 201 || (res.status === 409 && res.data && res.data.seeds)) {" in body
-    assert "} else if (res.status === 400 || res.status === 409) {" in body
-    assert body.index("res.data.seeds)) {") < body.index("res.status === 400 || res.status === 409")
-    assert "folderError(res)" in body[body.index("res.status === 400 || res.status === 409"):]
+    assert body.index(guard) < body.index("res.status === 201 ||") < body.index("} else if (res.status === 400) {")
+    assert "folderError(res)" in body[body.index("} else if (res.status === 400) {"):]
