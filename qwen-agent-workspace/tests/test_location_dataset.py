@@ -34,6 +34,7 @@ import character_dataset  # noqa: E402
 import location_testutil as lt  # noqa: E402
 import qwen_edit  # noqa: E402
 import story_engine_testutil as seu  # noqa: E402
+from test_character_lib import CLV_CUSTOM, CLV_ITEMS, clv_write_registry  # noqa: E402
 
 ld = importlib.machinery.SourceFileLoader(
     "location_dataset_for_tests", os.path.join(WS, "location_dataset.py")).load_module()
@@ -2216,3 +2217,18 @@ def test_qcl_review_focus_3_a_qwen_top_up_round_that_fails(env, monkeypatch, cap
     assert (data["status"], data["dataset"]["kept"]) == ("dataset", 11)
     assert data["edit"] == qwen_edit.settings("qwen21-q4", UNC)
     assert [r["round"] for r in _manifest(env)["rounds"]] == [1]
+
+
+# --- CLV-T6, CLV-T8 (custom LoRA validator spec V1, V6): custom edit LoRAs in a location record ------------
+
+def test_clv_t6_a_photo_location_with_custom_edit_loras(env, monkeypatch, tmp_path, capsys):
+    clv_write_registry()
+    fakes = _Fakes(monkeypatch)
+    assert ld.create(_create_args(name="old-mill", photos=_photos(tmp_path, 2), description=lt.MILL_DESC,
+                                  qwen_model="qwen2511-q4", lora=["user-hf=0.8", "user-local=0.5"])) == 0
+    ((spec, step),) = fakes.child_specs
+    assert (step, spec["edit"]) == ("edit", {"qwen_model": "qwen2511-q4", "loras": CLV_CUSTOM})
+    data = _record(env, "old-mill")
+    assert data["edit"] == qwen_edit.settings("qwen2511-q4", CLV_CUSTOM)
+    assert data["edit"]["loras"] == CLV_ITEMS[:2]
+    assert _manifest(env, "old-mill")["edit"] == data["edit"]

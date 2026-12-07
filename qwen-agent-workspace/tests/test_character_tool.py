@@ -24,6 +24,7 @@ import character_dataset  # noqa: E402
 import character_lib  # noqa: E402
 import qwen_edit  # noqa: E402
 from test_location_dataset import QWEN_FAILURE, _FakeRunJobs  # noqa: E402
+from test_character_lib import CLV_CUSTOM, CLV_ITEMS, clv_write_registry  # noqa: E402
 
 TOOL_PATH = os.path.join(WS, "bin", "character")
 tool = importlib.machinery.SourceFileLoader("character_tool", TOOL_PATH).load_module()
@@ -1314,3 +1315,20 @@ def test_qcl_review_focus_5_too_few_kept_on_the_qwen_path(lib_dir, monkeypatch, 
         % (os.path.join(cdir, "dataset"), os.path.join(cdir, "character.json")))
     data = character_lib.load_character("ronin")
     assert (data["status"], data["dataset"]["kept"], data["dataset"]["reference"]) == ("dataset", 1, "char_01")
+
+
+# --- CLV-T5, CLV-T7 (custom LoRA validator spec V1, V6): custom edit LoRAs in a character record -----------
+
+def test_clv_t5_a_seed_create_with_custom_edit_loras(tmp_path, lib_dir, monkeypatch, capsys):
+    clv_write_registry()
+    fakes = _Fakes(monkeypatch, face=[350, 100, 650, 500], describe=KYRA_DESCRIBE, scores=[9] * 25)
+    assert tool.main(_kyra_seed_create(tmp_path, "--no-review", "--qwen-model", "qwen2511-q4",
+                                       "--lora", "user-hf=0.8", "--lora", "user-local=0.5")) == 0
+    assert fakes.child_specs[0][0]["edit"] == {"qwen_model": "qwen2511-q4", "loras": CLV_CUSTOM}
+    data = character_lib.load_character("kyra")
+    assert data["edit"] == qwen_edit.settings("qwen2511-q4", CLV_CUSTOM)
+    assert data["edit"]["loras"] == CLV_ITEMS[:2]
+    with open(os.path.join(lib_dir, "kyra", "character.json"), encoding="utf-8") as f:
+        assert json.load(f)["edit"]["loras"] == CLV_ITEMS[:2]
+    text = qwen_edit.generator_text("qwen2511-q4", CLV_CUSTOM)
+    assert "edit model: %s" % text in capsys.readouterr().out.splitlines()

@@ -268,6 +268,10 @@ _OPTIONAL_KEYS = frozenset(["edit"])
 _EDIT_KEYS = frozenset(["qwen_model", "loras", "steps", "scheduler"])
 _EDIT_MODEL_KEYS = frozenset(["id", "repo"])
 _EDIT_LORA_KEYS = frozenset(["id", "repo", "file", "scale"])
+_EDIT_HF_LORA_KEYS = frozenset(["id", "repo", "revision", "file", "scale", "trigger"])
+_EDIT_LOCAL_LORA_KEYS = frozenset(["id", "source", "file", "sha256", "scale", "trigger"])
+_EDIT_REMOVED_LORA_KEYS = frozenset(["id", "scale", "removed"])
+_EDIT_LORA_SHAPES = (_EDIT_LORA_KEYS, _EDIT_HF_LORA_KEYS, _EDIT_LOCAL_LORA_KEYS, _EDIT_REMOVED_LORA_KEYS)
 
 
 class CharacterError(Exception):
@@ -392,6 +396,22 @@ def _validate_lora_entry(field, entry):
                                  % (field, key, entry[key]))
 
 
+def _edit_lora_ok(item):
+    """True when item is one recorded LoRA of movie_ui_seedgen.qwen_settings: a built-in, a custom Hugging Face or a
+    custom local LoRA (settings_item), or an id no longer in the registry (custom LoRA validator spec V2). Shape
+    only: the registry is not consulted."""
+    if not (isinstance(item, dict) and set(item) in _EDIT_LORA_SHAPES):
+        return False
+    if not (_is_number(item["scale"]) and 0 < item["scale"] <= 2):
+        return False
+    if item.get("source", "local") != "local" or item.get("removed", True) is not True:
+        return False
+    trigger = item.get("trigger")
+    if trigger is not None and not (isinstance(trigger, str) and trigger):
+        return False
+    return all(isinstance(item[k], str) and item[k] for k in item if k not in ("scale", "removed", "trigger"))
+
+
 def _edit_problem(edit):
     """The problem of a recorded Qwen edit settings block (qwen edit models spec QE31), or None. Shape
     only: the registry is not consulted."""
@@ -402,12 +422,13 @@ def _edit_problem(edit):
             and all(isinstance(model[k], str) and model[k] for k in ("id", "repo"))):
         return "qwen_model must be an object with exactly the keys id and repo, both non-empty strings, got %r" % (model,)
     loras = edit["loras"]
-    if not (isinstance(loras, list) and all(
-            isinstance(l, dict) and set(l) == _EDIT_LORA_KEYS
-            and all(isinstance(l[k], str) and l[k] for k in ("id", "repo", "file"))
-            and _is_number(l["scale"]) and 0 < l["scale"] <= 2 for l in loras)):
-        return ("loras must be a list of objects with exactly the keys file, id, repo (non-empty strings) and "
-                "scale (a number in (0, 2]), got %r" % (loras,))
+    if not (isinstance(loras, list) and all(_edit_lora_ok(l) for l in loras)):
+        return ("loras must be a list of recorded LoRA items, each an object with exactly the keys file, id, repo, "
+                "scale (a built-in LoRA); file, id, repo, revision, scale, trigger (a custom Hugging Face LoRA); "
+                "file, id, scale, sha256, source, trigger (a custom local file, source \"local\"); or id, removed, "
+                "scale (a LoRA no longer in the registry, removed true); id, file, repo, revision and sha256 are "
+                "non-empty strings, trigger is null or a non-empty string and scale is a number in (0, 2], got %r"
+                % (loras,))
     if not _is_int(edit["steps"]) or edit["steps"] < 1:
         return "steps must be an int >= 1, got %r" % (edit["steps"],)
     if edit["scheduler"] is not None and not (isinstance(edit["scheduler"], str) and edit["scheduler"]):

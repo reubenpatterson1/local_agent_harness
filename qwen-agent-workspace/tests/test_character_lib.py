@@ -19,6 +19,7 @@ WS = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, WS)
 
 import character_lib  # noqa: E402
+import movie_ui_seedgen as seedgen  # noqa: E402
 
 # The exception classes are looked up on the module at call time, never bound with
 # "from character_lib import ...": bin/ltx-movie, bin/ltx-story-manifest and
@@ -581,8 +582,7 @@ def _bad_edits():
     no_steps = dict((k, v) for k, v in EDIT.items() if k != "steps")
     model = {"id": "qwen21-q4"}
     keys = "must be an object with exactly the keys loras, qwen_model, scheduler, steps, got %r"
-    loras_text = ("loras must be a list of objects with exactly the keys file, id, repo (non-empty strings) and "
-                  "scale (a number in (0, 2]), got %r")
+    loras_text = LORAS_TEXT
     out = [("x", keys % ("x",)), (no_steps, keys % (no_steps,)),
            (dict(EDIT, qwen_model=model), "qwen_model must be an object with exactly the keys id and repo, both "
             "non-empty strings, got %r" % (model,))]
@@ -620,3 +620,88 @@ def test_qclt16_a_descriptor_character_records_its_qwen_engine(lib_dir):
         assert _raises(character_lib.validate_character, dict(descriptor, edit=bad)) == "edit: " + text, bad
     del descriptor["edit"]
     character_lib.validate_character(descriptor, name="kyra")
+
+
+# --- CLV-T1, CLV-T2 (custom LoRA validator spec V1-V5): the recorded LoRA items of qwen_settings -------------
+# The CLV fixtures are shared: tests/test_location_lib.py, tests/test_character_tool.py and
+# tests/test_location_dataset.py import them.
+
+LORAS_TEXT = ("loras must be a list of recorded LoRA items, each an object with exactly the keys file, id, repo, "
+              "scale (a built-in LoRA); file, id, repo, revision, scale, trigger (a custom Hugging Face LoRA); "
+              "file, id, scale, sha256, source, trigger (a custom local file, source \"local\"); or id, removed, "
+              "scale (a LoRA no longer in the registry, removed true); id, file, repo, revision and sha256 are "
+              "non-empty strings, trigger is null or a non-empty string and scale is a number in (0, 2], got %r")
+CLV_SHA = "e8f98cb5f976c9431f2bef47bd1a97caa1ee4ce7"
+CLV_TRIGGER = "transform the image to realistic photograph"
+CLV_USER_LORAS = [
+    {"id": "user-hf", "label": "Anything to Real Characters 2511", "family": "qwen2511", "source": "hf",
+     "repo": "WarmBloodAban/Anything_to_Real_Characters_2511", "revision": CLV_SHA,
+     "file": "AnythingtoRealCharacters2511_20.safetensors", "bytes": 354082336, "default_on": False,
+     "default_scale": 1.0, "license": "apache-2.0", "steps": None, "scheduler": None, "trigger": CLV_TRIGGER,
+     "user": True},
+    {"id": "user-local", "label": "real.safetensors", "family": "qwen2511", "source": "local",
+     "path": "/fixtures/real.safetensors", "file": "real.safetensors", "sha256": "ab" * 32, "bytes": 1024,
+     "default_on": False, "default_scale": 1.0, "license": "not stated (local file)", "steps": None,
+     "scheduler": None, "trigger": None, "user": True}]
+CLV_SELECTION = [{"id": "user-hf", "scale": 0.8}, {"id": "user-local", "scale": 0.5},
+                 {"id": "user-gone", "scale": 1.0}]
+CLV_CUSTOM = CLV_SELECTION[:2]
+CLV_ITEMS = [
+    {"id": "user-hf", "repo": "WarmBloodAban/Anything_to_Real_Characters_2511", "revision": CLV_SHA,
+     "file": "AnythingtoRealCharacters2511_20.safetensors", "scale": 0.8, "trigger": CLV_TRIGGER},
+    {"id": "user-local", "source": "local", "file": "real.safetensors", "sha256": "ab" * 32, "scale": 0.5,
+     "trigger": None},
+    {"id": "user-gone", "scale": 1.0, "removed": True}]
+
+
+def clv_write_registry():
+    """Write CLV_USER_LORAS as this test's registry file ($SEED_EDIT_USER_LORAS, set per test by tests/conftest.py)."""
+    path = os.environ["SEED_EDIT_USER_LORAS"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"schema": "seed-edit.user-loras.v1", "loras": CLV_USER_LORAS}, f)
+
+
+def clv_good_items():
+    """Spec V2's accepted items: EDIT's built-in item, CLV_ITEMS, and boundary values of each shape."""
+    return EDIT["loras"] + CLV_ITEMS + [dict(CLV_ITEMS[0], trigger=None, scale=2), dict(CLV_ITEMS[1], scale=1),
+                                        dict(EDIT["loras"][0], scale=0.01)]
+
+
+def clv_bad_items():
+    """Spec V2's refusals (95 items): for each recorded shape (EDIT's built-in item and CLV_ITEMS) an unknown key,
+    every one-key removal, the bad scales and the bad values of its string fields; then the bad source, removed
+    and trigger values, an HF item with a source key, and two items that are not objects."""
+    out = []
+    for item in EDIT["loras"] + CLV_ITEMS:
+        out.append(dict(item, extra="x"))
+        out += [dict((k, v) for k, v in item.items() if k != key) for key in item]
+        out += [dict(item, scale=bad) for bad in (0, -1, 2.5, True, "1", None, float("nan"))]
+        out += [dict(item, **{key: bad}) for key in item if key not in ("scale", "removed", "trigger", "source")
+                for bad in ("", 7, None)]
+    out += [dict(CLV_ITEMS[0], trigger=""), dict(CLV_ITEMS[0], trigger=7), dict(CLV_ITEMS[1], trigger=""),
+            dict(CLV_ITEMS[1], source="hf"), dict(CLV_ITEMS[1], source=""), dict(CLV_ITEMS[2], removed=False),
+            dict(CLV_ITEMS[2], removed=1), dict(CLV_ITEMS[2], removed="true"), dict(CLV_ITEMS[0], source="local"),
+            "uncensored", ["user-hf", 0.8]]
+    return out
+
+
+def test_clv_t1_every_recorded_lora_item_validates(lib_dir):
+    clv_write_registry()
+    edit = seedgen.qwen_settings("qwen2511-q4", CLV_SELECTION)
+    assert edit["loras"] == CLV_ITEMS
+    for source in ({"type": "seed_image", "path": "/fixtures/seed.png"}, {"type": "descriptor"}):
+        data = dict(make_character(lib_dir, status="untrained"), source=source, edit=edit)
+        character_lib.validate_character(data, name="kyra")
+        character_lib.write_character(data)
+        assert character_lib.load_character("kyra")["edit"] == edit
+        character_lib.validate_character(dict(data, edit=dict(EDIT, loras=clv_good_items())), name="kyra")
+
+
+def test_clv_t2_other_lora_items_are_refused(lib_dir):
+    data = make_character(lib_dir, status="untrained")
+    cases = [EDIT["loras"] + [bad] for bad in clv_bad_items()] + [{"id": "uncensored"}, None]
+    assert len(cases) == 97
+    for loras in cases:
+        assert _raises(character_lib.validate_character, dict(data, edit=dict(EDIT, loras=loras))) == (
+            "edit: " + LORAS_TEXT % (loras,)), loras
