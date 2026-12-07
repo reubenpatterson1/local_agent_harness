@@ -269,6 +269,12 @@ _EDIT_KEYS = frozenset(["qwen_model", "loras", "steps", "scheduler"])
 _EDIT_MODEL_KEYS = frozenset(["id", "repo"])
 _EDIT_LORA_KEYS = frozenset(["id", "repo", "file", "scale"])
 
+# Reference images (docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md, 3.4): a
+# character.json-only optional key. _OPTIONAL_KEYS stays equal to location_lib's (test_qet15).
+_CHARACTER_OPTIONAL_KEYS = frozenset(["references"])
+_REFERENCE_KEYS = frozenset(["file", "caption", "sha256"])
+REFERENCES_MAX = 9
+
 
 class CharacterError(Exception):
     """A character library problem: bad input, a missing or invalid record, or a cast
@@ -415,6 +421,29 @@ def _edit_problem(edit):
     return None
 
 
+def _references_problem(refs):
+    """The problem of a recorded references list (reference images spec 3.4), or None. Shape only."""
+    if not (isinstance(refs, list) and 1 <= len(refs) <= REFERENCES_MAX):
+        return "must be a list of 1 to 9 objects, got %r" % (refs,)
+    seen = {}
+    for k, item in enumerate(refs, start=1):
+        if not (isinstance(item, dict) and set(item) == _REFERENCE_KEYS):
+            return "item %d must be an object with exactly the keys caption, file, sha256, got %r" % (k, item)
+        if item["file"] != "references/ref_%02d.png" % k:
+            return "item %d: file must be references/ref_%02d.png, got %r" % (k, k, item["file"])
+        caption = item["caption"]
+        if caption is not None and not (isinstance(caption, str) and 1 <= len(caption) <= 60 and ":" not in caption
+                                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in caption)):
+            return ("item %d: caption must be null or 1 to 60 characters with no ':' and no control characters, got %r"
+                    % (k, caption))
+        if not (isinstance(item["sha256"], str) and SHA256_RE.fullmatch(item["sha256"])):
+            return "item %d: sha256 must be 64 lowercase hex characters, got %r" % (k, item["sha256"])
+        if item["sha256"] in seen:
+            return "item %d repeats the image of item %d" % (k, seen[item["sha256"]])
+        seen[item["sha256"]] = k
+    return None
+
+
 def validate_character(data, name=None):
     """Strict schema_version 1 validation (spec 2.3). Raises CharacterError("<field>:
     <reason>"). File existence is not checked here."""
@@ -423,7 +452,8 @@ def validate_character(data, name=None):
     missing = sorted(_TOP_LEVEL_KEYS - set(data))
     if missing:
         raise CharacterError("top level: missing keys %s" % ", ".join(missing))
-    extra = sorted(set(data) - _TOP_LEVEL_KEYS - _OPTIONAL_KEYS)
+    extra = sorted(set(data) - _TOP_LEVEL_KEYS - _OPTIONAL_KEYS
+                   - _CHARACTER_OPTIONAL_KEYS)
     if extra:
         raise CharacterError("top level: unexpected keys %s" % ", ".join(extra))
     if not _is_int(data["schema_version"]) or data["schema_version"] != SCHEMA_VERSION:
@@ -515,6 +545,12 @@ def validate_character(data, name=None):
         problem = _edit_problem(data["edit"])
         if problem is not None:
             raise CharacterError("edit: " + problem)
+    if "references" in data:
+        if "edit" not in data:
+            raise CharacterError("references: need the edit key (reference images are only for Qwen edits)")
+        problem = _references_problem(data["references"])
+        if problem is not None:
+            raise CharacterError("references: " + problem)
 
 
 def load_character(name):
