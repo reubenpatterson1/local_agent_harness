@@ -1210,6 +1210,13 @@ def store_upload(state, data, ext):
     return {"upload_id": upload_id, "path": path, "bytes": len(data)}
 
 
+def _reference_uploads(state, refs):
+    """Reference images spec 3.7: ApiError(400) unless every cleaned extra_refs item names an existing upload."""
+    for k, item in enumerate(refs, start=1):
+        if not os.path.isfile(os.path.join(state, "uploads", item["upload_id"])):
+            raise ApiError(400, "reference image %d: upload %s not found" % (k, item["upload_id"]))
+
+
 def _h_upload(self, groups, query, body):
     media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
     ext, magic = UPLOAD_TYPES[media]
@@ -1539,14 +1546,28 @@ def character_create_errors(body, state):
         errors.append("seed image upload %s not found" % (_fs_text(seed) if isinstance(seed, str) else seed,))
     if not isinstance(force, bool):
         errors.append("force must be true or false")
+    refs_model, refs_checked = None, True
     if _edit_given(body):
         model_id, _loras, error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
         if error is not None:
             errors.append(error)
-        elif seed is None:
-            text = seedgen.text_to_image_error(model_id)
-            if text is not None:
-                errors.append(text)
+            refs_checked = False
+        else:
+            refs_model = model_id
+            if seed is None:
+                text = seedgen.text_to_image_error(model_id)
+                if text is not None:
+                    errors.append(text)
+    elif seed is not None:
+        refs_model = seedgen.DEFAULT_QWEN_MODEL
+    if refs_checked:
+        refs, error = seedgen.clean_extra_refs(body.get("extra_refs"), refs_model)
+        if error is not None:
+            errors.append(error)
+        else:
+            for k, item in enumerate(refs, start=1):
+                if not os.path.isfile(os.path.join(state, "uploads", item["upload_id"])):
+                    errors.append("reference image %d: upload %s not found" % (k, item["upload_id"]))
     return errors
 
 
@@ -1583,6 +1604,13 @@ def _h_character_create(self, groups, query, body):
         if text is not None:
             raise ApiError(409, text)
         fields["qwen_model"], fields["loras"] = model_id, loras
+    refs_model = fields.get("qwen_model") or (seedgen.DEFAULT_QWEN_MODEL if fields["seed_upload"] else None)
+    refs = seedgen.clean_extra_refs(body.get("extra_refs"), refs_model)[0]
+    if refs:
+        error = lib.extra_refs_tool_error(real, "character", "create")
+        if error is not None:
+            raise ApiError(409, error)
+        fields["extra_refs"] = refs
     return create_character_job(self.server, "character-create", real, fields)
 
 
@@ -1660,6 +1688,15 @@ def _h_character_seed_folder(self, groups, query, body):
             if text is not None:
                 raise ApiError(409, text)
         edit = (model_id, loras)
+    refs, error = seedgen.clean_extra_refs(body.get("extra_refs"),
+                                           edit[0] if edit is not None else seedgen.DEFAULT_QWEN_MODEL)
+    if error is not None:
+        raise ApiError(400, error)
+    _reference_uploads(server.state, refs)
+    if refs and not clean["preview"]:
+        error = lib.extra_refs_tool_error(real, "character", "create")
+        if error is not None:
+            raise ApiError(409, error)
     rows = _character_rows(server, real, body, clean)
     if clean["preview"]:
         return 200, _character_response(server, rows)
@@ -1677,6 +1714,8 @@ def _h_character_seed_folder(self, groups, query, body):
                       "force": False, "ws": real, "seed_folder": {"run": run, "name": rows[i]["name"]}}
             if edit is not None:
                 fields["qwen_model"], fields["loras"] = edit
+            if refs:
+                fields["extra_refs"] = refs
             created.append((i, name, _character_job_locked(server, "character-create", real, fields)))
     job_ids = {}
     for i, name, job_id in created:
@@ -1703,6 +1742,9 @@ def _h_character_regenerate(self, groups, query, body):
             model_id, _loras, error = seedgen.qwen_selection(body.get("qwen_model"), body.get("loras"))
             if error is not None:
                 errors.append(error)
+            elif isinstance(record, dict) and isinstance(record.get("references"), list) and seedgen.extra_refs_cap_error(
+                    model_id, len(record["references"])) is not None:
+                errors.append(seedgen.extra_refs_cap_error(model_id, len(record["references"])))
             elif descriptor:
                 text = seedgen.text_to_image_error(model_id)
                 if text is not None:
@@ -1904,6 +1946,12 @@ def _h_seed_run_create(self, groups, query, body):
     if error is not None:
         raise ApiError(400, error)
     source, ext = _seed_source(server, real, clean["source"])
+    refs = clean.get("extra_refs") or []
+    if refs:
+        _reference_uploads(server.state, refs)
+        error = lib.extra_refs_tool_error(real, "seed-edit")
+        if error is not None:
+            raise ApiError(409, error)
     models, detail = lib.seed_edit_check(real, seedgen.QWEN_MODEL_IDS, seedgen.qwen_lora_ids())
     error = seedgen.availability_error(models, detail, clean)
     if error is not None:
@@ -1926,6 +1974,11 @@ def _h_seed_run_create(self, groups, query, body):
     run_dir = os.path.join(root, run)
     source_file = "source." + ext
     shutil.copyfile(source, os.path.join(run_dir, source_file))
+    ref_items = []
+    for k, item in enumerate(refs, start=1):
+        name = "ref_%02d.%s" % (k, item["upload_id"].rsplit(".", 1)[1])
+        shutil.copyfile(os.path.join(server.state, "uploads", item["upload_id"]), os.path.join(run_dir, name))
+        ref_items.append({"file": name, "caption": item["caption"], "sha256": item["upload_id"].split(".", 1)[0]})
     origin = clean["source"]
     with STORE_LOCK:
         job_id = lib.new_job_id(server.state)
@@ -1937,6 +1990,8 @@ def _h_seed_run_create(self, groups, query, body):
                   "source": source_file, "source_origin": origin, "job": job_id, "error": None,
                   "candidates": [{"n": i, "seed": seed + i, "status": "pending", "seconds": None}
                                  for i in range(1, clean["candidates"] + 1)]}
+        if ref_items:
+            record["extra_refs"] = ref_items
         lib.write_json_atomic(os.path.join(run_dir, "run.json"), record)
         fields = {"ws": real, "run": run, "source_file": source_file, "prompt": clean["prompt"],
                   "model": clean["model"], "strength": clean["strength"], "qwen_model": clean["qwen_model"],
@@ -1944,6 +1999,8 @@ def _h_seed_run_create(self, groups, query, body):
                   "seed": seed, "source": origin}
         if clean.get("critic") is True:
             fields["critic"] = True
+        if ref_items:
+            fields["extra_refs"] = [{"file": r["file"], "caption": r["caption"]} for r in ref_items]
         lib.create_job(server.state, job_id, "seed-edit", real, None, None, lib.seed_edit_argv(fields, real), fields)
     return 201, {"run": run_view(server, real, run, run_dir, record, lib.read_queue(server.state))}
 

@@ -51,6 +51,8 @@
   const CHARACTER_REGEN_PICKER = qwenPicker("ch-rq", false);
   const COMPOSE_PICKER = qwenPicker("c-sq", true);
   const STILLS_PICKER = qwenPicker("c-st", false);
+  const SEED_REFS = refPicker("se-xr");
+  const CHARACTER_REFS = refPicker("ch-xr");
   STILLS_PICKER.family = "qwen21";   // Qwen stills spec 2.8: only Qwen-Image-2.1 makes a still from text
 
   // --- helpers -------------------------------------------------------------------------
@@ -947,7 +949,9 @@
     part(box, "summary").textContent = "checking and queueing " + sent.length + " seeds…";
     try {
       const res = await api("POST", box.endpoint, request);
-      if (res.status === 201 || res.status === 409) {
+      // A 409 without per-seed results (a refused request, e.g. an old release tool) is shown like a 400.
+      if (res.status === 409 && !(res.data && res.data.seeds)) { res.status = 400; }
+      if (res.status === 201 || (res.status === 409 && res.data && res.data.seeds)) {
         sent.forEach(function (row, i) {
           const seed = res.data.seeds[i];
           folderResult(box, row, seed);
@@ -2313,6 +2317,84 @@
     return p;
   }
 
+  // Reference images spec 3.8: the Seeds and Characters copy of Compose's Extra references control. prefix names
+  // its elements <prefix>-add, -file, -status, -note, -list. p.items holds {upload_id, caption}; p.update sets p.on.
+  const SEED_REFS_HINT = "Each Qwen edit gets the source as Picture 1, then these pictures in order. A caption " +
+    "names what a picture shows, e.g. the sword or her face from the side. More than 4 pictures in all can blend " +
+    "faces, clothing and props.";
+  const SEED_REFS_ZIMAGE_NOTE = "Reference images need the Qwen-Image model; Z-Image img2img takes none.";
+  const CHAR_REFS_SEED_HINT = "Every Qwen edit of the dataset gets the seed as Picture 1, then these pictures in " +
+    "order. A caption names what a picture shows, e.g. the red scarf or her face from the side. A picture of the " +
+    "person must show the same person as the seed: the identity check still compares every still with the seed only.";
+  const CHAR_REFS_TEXT_HINT = "Without a seed image, char_01 is a Qwen edit of these pictures (Picture 1 onward) " +
+    "instead of text alone, and every other still gets char_01 as Picture 1, then these pictures. A caption names " +
+    "what a picture shows, e.g. the red scarf or her face from the side. A picture of the person must show the " +
+    "person the descriptor describes.";
+  const CHAR_REFS_ZIMAGE_NOTE = "Reference images need a seed image or the Qwen-Image-2.1 engine; Z-Image takes none.";
+  function refPicker(prefix) {
+    const p = {items: [], on: false, max: 0, key: "", changed: function () {}};
+    function node(suffix) { return $("#" + prefix + suffix); }
+    // entry: the chosen registry model or null; off: why the control is disabled ("" when it is not); first: the
+    // picture number of the first reference image; hint: the note when nothing is wrong.
+    p.update = function (entry, off, first, hint) {
+      p.max = entry ? entry.max_references - 1 : 0;
+      p.on = !off && p.max > 0;
+      let note;
+      if (off) { note = off; }
+      else if (!entry) { note = "checking models…"; }
+      else if (p.max < 1) { note = entry.label + " reads only the first picture, so it takes no reference images."; }
+      else if (p.items.length > p.max) {
+        note = entry.label + " takes at most " + p.max + " reference images; remove " + (p.items.length - p.max) + ".";
+      } else { note = hint; }
+      node("-note").textContent = note;
+      node("-add").disabled = !p.on || p.items.length >= p.max;
+      const key = JSON.stringify([p.on, first, p.items.map(function (x) { return x.upload_id; })]);
+      if (key === p.key) { return; }
+      p.key = key;
+      const list = clear(node("-list"));
+      p.items.forEach(function (x, i) {
+        const caption = el("input", {type: "text", maxlength: "60", size: "24", placeholder: "caption, e.g. the sword"});
+        caption.value = x.caption;
+        caption.disabled = !p.on;
+        caption.addEventListener("input", function () { x.caption = caption.value; });
+        const remove = el("button", {type: "button", text: "Remove"});
+        remove.addEventListener("click", function () {
+          p.items.splice(i, 1);
+          p.changed();
+        });
+        list.appendChild(el("li", {}, ["Picture " + (i + first) + ": upload " + x.upload_id.slice(0, 12) + " ",
+          caption, " ", remove]));
+      });
+    };
+    p.over = function () { return p.on && p.items.length > p.max; };
+    p.fields = function () {
+      return p.on ? p.items.map(function (x) { return {upload_id: x.upload_id, caption: x.caption.trim() || null}; }) : [];
+    };
+    p.listen = function (callback) {
+      p.changed = callback;
+      node("-add").addEventListener("click", function () { node("-file").click(); });
+      node("-file").addEventListener("change", async function () {
+        const file = node("-file").files[0];
+        node("-file").value = "";
+        if (!file) { return; }
+        node("-status").textContent = "uploading...";
+        try {
+          const id = await uploadFile(file);
+          if (p.items.some(function (x) { return x.upload_id === id; })) {
+            node("-status").textContent = "that image is already a reference image";
+          } else {
+            p.items.push({upload_id: id, caption: ""});
+            node("-status").textContent = "uploaded " + id.slice(0, 12);
+          }
+        } catch (err) {
+          node("-status").textContent = String(err.message);
+        }
+        callback();
+      });
+    };
+    return p;
+  }
+
   function setSeedSource(source, statusText) {
     S.seeds.source = source;
     S.seeds.natural = null;
@@ -2366,6 +2448,9 @@
     show($("#se-strength-box"), model === "zimage");
     show($("#se-qwen-box"), model === "qwen");
     show($("#se-critic-box"), model === "qwen");
+    const seedPick = model === "qwen" ? SEED_PICKER.selection() : null;
+    SEED_REFS.update(seedPick ? seedQwenEntry(seedPick.model) : null, model === "qwen" ? "" : SEED_REFS_ZIMAGE_NOTE, 2,
+                     SEED_REFS_HINT);
     $("#se-prompt-count").textContent = $("#se-prompt").value.length + " / " + SEED_PROMPT_MAX + " characters";
     const natural = S.seeds.natural;
     const canvas = natural ? seedCanvas(natural.width, natural.height, seedMultiple()) : null;
@@ -2389,6 +2474,7 @@
       reason = SEED_MODEL_LABELS[model] + " unavailable: " + ((entry && entry.reason) || cap.reason || "probing");
     }
     else if (qwenReason) { reason = qwenReason; }
+    else if (SEED_REFS.over()) { reason = $("#se-xr-note").textContent; }
     else if (model === "zimage" && !(Number.isFinite(strength) && strength >= 0.10 && strength <= 0.90)) {
       reason = "strength must be from 0.10 to 0.90";
     }
@@ -2412,6 +2498,7 @@
             candidates: Number($("#se-candidates").value), seed: seedText === "" ? null : Number(seedText),
             qwen_model: model === "qwen" ? SEED_PICKER.selection().model : null, loras: model === "qwen" ? SEED_PICKER.selection().loras : null};
     if (model === "qwen" && $("#se-critic").checked) { body.critic = true; }
+    body.extra_refs = SEED_REFS.fields();
     return body;
   }
 
@@ -2675,6 +2762,7 @@
   function setupSeeds() {
     $("#se-file").addEventListener("change", onSeedSourceFile);
     $("#se-generate").addEventListener("click", generateSeeds);
+    SEED_REFS.listen(updateSeedButtons);
     $("#se-source-img").addEventListener("load", function () {
       const img = $("#se-source-img");
       if (!S.seeds.source) { return; }
@@ -2736,6 +2824,11 @@
       const e = res.data.character.edit;
       CHARACTER_REGEN_PICKER.select(e ? e.qwen_model.id : "qwen2511-bf16", e ? e.loras.map(function (l) { return {id: l.id, scale: l.scale}; }) : []);
     }
+    const refs = res.data.character.references || [];
+    $("#ch-rq-xr-note").textContent = refs.length ? "Regenerate reuses the " + refs.length + " reference image" +
+      (refs.length === 1 ? "" : "s") + " this character was created with: " + refs.map(function (r) {
+        return r.caption ? "“" + r.caption + "”" : "(no caption)"; }).join(", ") + "." : "";
+    show($("#ch-rq-xr-note"), refs.length > 0);
     updateCharacterButtons();
   }
 
@@ -2757,6 +2850,10 @@
     const createReason = seedOn || textQwen ? CHARACTER_PICKER.reason() : "";
     $("#ch-cq-reason").textContent = createReason;
     if (createReason) { $("#ch-create").disabled = true; }
+    const refsPick = seedOn || textQwen ? CHARACTER_PICKER.selection() : null;
+    CHARACTER_REFS.update(refsPick ? seedQwenEntry(refsPick.model) : null, seedOn || textQwen ? "" : CHAR_REFS_ZIMAGE_NOTE,
+                          seedOn ? 2 : 1, seedOn ? CHAR_REFS_SEED_HINT : CHAR_REFS_TEXT_HINT);
+    if (CHARACTER_REFS.over()) { $("#ch-create").disabled = true; }
     const record = S.character ? S.character.character : null;
     const seedCharacter = Boolean(record && record.source.type === "seed_image");
     const qwenCharacter = Boolean(record && record.source.type === "descriptor" && record.edit);
@@ -2781,7 +2878,7 @@
   }
 
   async function createCharacter(force) {
-    if (!force && FOLDER_BOXES.characters.mode()) { openFolderConfirm(FOLDER_BOXES.characters, {ws: S.ws, name: $("#ch-name").value.trim(), phrase: $("#ch-phrase").value.trim(), seed: numberOrNull("#ch-seed"), qwen_model: CHARACTER_PICKER.selection().model, loras: CHARACTER_PICKER.selection().loras}); return; }
+    if (!force && FOLDER_BOXES.characters.mode()) { openFolderConfirm(FOLDER_BOXES.characters, {ws: S.ws, name: $("#ch-name").value.trim(), phrase: $("#ch-phrase").value.trim(), seed: numberOrNull("#ch-seed"), qwen_model: CHARACTER_PICKER.selection().model, loras: CHARACTER_PICKER.selection().loras, extra_refs: CHARACTER_REFS.fields()}); return; }
     let body;
     if (force) {
       body = Object.assign({}, S.character.last_create_fields, {force: true});
@@ -2799,6 +2896,7 @@
               class_noun: textOrNull("#ch-class"), descriptor: file ? null : textOrNull("#ch-descriptor"),
               trigger: textOrNull("#ch-trigger"), seed: numberOrNull("#ch-seed"), seed_upload: seed, force: false,
               qwen_model: file || textQwen ? CHARACTER_PICKER.selection().model : null, loras: file || textQwen ? CHARACTER_PICKER.selection().loras : null};
+      body.extra_refs = CHARACTER_REFS.fields();
     }
     body.ws = S.ws;
     const res = await api("POST", "/api/characters", body);
@@ -2817,6 +2915,7 @@
     $("#ch-folder-mode").addEventListener("change", updateCharacterButtons);
     CHARACTER_PICKER.listen(updateCharacterButtons);
     CHARACTER_REGEN_PICKER.listen(updateCharacterButtons);
+    CHARACTER_REFS.listen(updateCharacterButtons);
     $("#ch-seed-file").addEventListener("change", updateCharacterButtons);
     $("#ch-engine").addEventListener("change", updateCharacterButtons);
     const charactersBox = FOLDER_BOXES.characters;

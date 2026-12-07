@@ -4,8 +4,10 @@
 
   bin/character create NAME --phrase PHRASE --seed-image PATH [--descriptor TEXT --class NOUN]
                         [--trigger WORD] [--seed N] [--force] [--no-review] [--qwen-model ID] [--lora ID=SCALE ...]
+                        [--extra-ref PATH[:CAPTION] ...]
   bin/character create NAME --phrase PHRASE --descriptor TEXT --class NOUN
                         [--trigger WORD] [--seed N] [--qwen-model ID] [--lora ID=SCALE ...]
+                        [--extra-ref PATH[:CAPTION] ...]
   bin/character create NAME --regenerate [--seed N | --new-seed] [--no-review] [--qwen-model ID] [--lora ID=SCALE ...]
   bin/character train NAME [--video] [--stills] [--force]
   bin/character list
@@ -26,6 +28,13 @@ into the other 23 (docs/superpowers/specs/2026-11-28-qwen-character-location-eng
 trains the video LoRA (ltx-2-mlx) and, when mflux is installed and its adapter passes the
 compat gate, the stills LoRA. list and show read the library only. A trained character is
 cast into a movie with bin/ltx-movie --character NAME or --cast "PHRASE=NAME".
+
+Reference images
+(docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md): each --extra-ref
+PATH[:CAPTION] is copied to references/ref_KK.png and recorded in character.json, and every Qwen
+edit of the dataset gets it after its own picture, named in the prompt by its caption; --regenerate
+reuses them. Without --seed-image, char_01 is a Qwen edit of the reference images. The identity
+check still scores each still against char_00 or char_01 only.
 
 Exit codes: 0 success, 1 runtime failure, 2 argument or precondition failure, 3 create kept
 fewer than 12 stills.
@@ -84,6 +93,11 @@ def build_parser():
     p.add_argument("--lora", dest="lora", action="append", default=None, metavar="ID=SCALE",
                    help="with --qwen-model: a registry LoRA of its family, 0 < SCALE <= 2 (repeatable); none listed "
                         "means no LoRA")
+    p.add_argument("--extra-ref", dest="extra_ref", action="append", default=None, metavar="PATH[:CAPTION]",
+                   help="a reference image (a prop, clothing, or the person) that every Qwen edit of the dataset also "
+                        "gets after its own picture, named in the prompt by its optional caption (repeatable, at most "
+                        "9; needs a Qwen model that takes several pictures: a qwen21 model or qwen2511-bf16); without "
+                        "--seed-image, char_01 is a Qwen edit of these pictures instead of text alone")
     t = sub.add_parser("train", help="train the video LoRA and/or the stills LoRA")
     t.add_argument("name", metavar="NAME")
     t.add_argument("--video", action="store_true")

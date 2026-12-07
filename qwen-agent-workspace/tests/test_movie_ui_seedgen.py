@@ -1332,7 +1332,7 @@ def test_sgt34_the_new_python_files_and_the_tool_imports():
     with open(os.path.join(WS, "bin", "seed-edit"), encoding="utf-8") as f:
         source = f.read()
     assert re.findall(r"^(?:import|from)\s+([A-Za-z_][\w.]*)", source, re.M) == [
-        "argparse", "glob", "json", "os", "re", "secrets", "shutil", "signal", "sys", "time", "movie_ui_lib",
+        "argparse", "glob", "hashlib", "json", "os", "re", "secrets", "shutil", "signal", "sys", "time", "movie_ui_lib",
         "movie_ui_seedgen", "qwen_edit"]
 
 

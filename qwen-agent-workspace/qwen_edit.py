@@ -2,7 +2,9 @@
 Section 2): the selection checks (is a registry model and its LoRAs installed, does the host reach the
 model's memory floor) and one child run over a list of edit jobs, every output screened with content
 safety. bin/seed-edit, location_dataset.py and character_dataset.py import it; bin/ltx-movie loads it by
-path, and only when --seed-edit-model names a registry model.
+path, and only when --seed-edit-model names a registry model. Reference images
+(docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md): split_extra_ref, extra_refs_cap_problem
+and reference_sentence are bin/seed-edit's and character_dataset's shared --extra-ref rules.
 
 The mflux registry models run seed_edit_mflux_child.py under the mflux venv's Python, offline and with no
 Hugging Face token in its environment, and this process screens every output before it gets its final
@@ -65,6 +67,11 @@ MULTI_REFERENCE_REFUSED = {          # registry models that cannot edit with sev
                     "ignored; use qwen2511-bf16 or a qwen21 model"),
 }
 MULTI_REFERENCE_MODEL_IDS = tuple(m for m in MODEL_IDS if m not in MULTI_REFERENCE_REFUSED)
+# Reference images on the Seeds and Characters screens
+# (docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md): bin/ltx-movie's picture names.
+EXTRA_REFS_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+                       "tenth")                                    # bin/ltx-movie EXTRA_REFS_ORDINALS
+EXTRA_REFS_NO_CAPTION = "is one more reference picture"            # bin/ltx-movie EXTRA_REFS_NO_CAPTION
 MFLUX_LINE_RE = re.compile(r"^seed-edit-child done (\d+) ([0-9]+\.[0-9])$")
 QWENEDIT_LINE_RE = re.compile(r"^(\S+) (ok|blocked) ([0-9]+\.[0-9])s$")
 CHILD = None    # the running Qwen child's Popen, or None
@@ -462,6 +469,47 @@ def reference_memory_problem(model_id, references):
     if problem is None:
         return None
     return "%s with %d reference images is unavailable: %s" % (entry["label"], references, problem)
+
+
+def split_extra_ref(value):
+    """(path, caption) of one --extra-ref value, PATH or PATH:CAPTION (extra references spec Decision 8): the whole
+    value when it is an existing file (no caption), else split at its last ":". The caption is stripped, then of
+    trailing "." and whitespace; an empty caption is None. Raises SelectionError with the refusal text."""
+    path, caption = value, None
+    if not os.path.isfile(value) and ":" in value:
+        path, caption = value.rsplit(":", 1)
+    if not os.path.isfile(path):
+        raise SelectionError("--extra-ref %s: no such image file (the form is PATH or PATH:CAPTION, and a caption "
+                             "cannot contain ':')" % value)
+    if caption is not None:
+        caption = caption.strip().rstrip(".").strip() or None
+    if caption is not None and (len(caption) > lib.EXTRA_REFS_CAPTION_MAX
+                                or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in caption)):
+        raise SelectionError("--extra-ref %s: the caption must be at most 60 characters with no control characters"
+                             % value)
+    return path, caption
+
+
+def extra_refs_cap_problem(model_id, count):
+    """None when one edit of model_id can take its own picture and count reference images, else the refusal text."""
+    if count == 0:
+        return None
+    cap = max_references(model_id)
+    if cap == 1:
+        return ("--extra-ref: %s reads only the first input image, so it takes no reference images; choose a qwen21 "
+                "model (up to 9) or qwen2511-bf16 (up to 2)" % label(model_id))
+    if 1 + count > cap:
+        return ("--extra-ref: %s takes at most %d pictures per edit (the picture it edits, then the reference "
+                "images); give at most %d --extra-ref" % (label(model_id), cap, cap - 1))
+    return None
+
+
+def reference_sentence(captions, first):
+    """The pictures part of a reference prompt: "Picture N, the Nth input image, shows CAPTION" (EXTRA_REFS_NO_CAPTION
+    for a None caption) per caption, numbered from first + 1 and joined with "; ", with no ending."""
+    return "; ".join("Picture %d, the %s input image, %s" % (k, EXTRA_REFS_ORDINALS[k - 1],
+                                                             "shows " + c if c else EXTRA_REFS_NO_CAPTION)
+                     for k, c in enumerate(captions, start=first + 1))
 
 
 def child_timeout(n_jobs):

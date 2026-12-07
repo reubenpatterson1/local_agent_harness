@@ -1368,6 +1368,8 @@ def character_argv(kind, fields, ws_real, state, py=sys.executable):
         argv += ["--seed", str(fields["seed"])]
     if fields.get("qwen_model") is not None:
         argv += qwen_edit_flags("--qwen-model", "--lora", fields["qwen_model"], fields.get("loras"))
+    for item in fields.get("extra_refs") or []:      # reference images spec 3.6
+        argv += ["--extra-ref", extra_ref_arg(state, item)]
     if fields.get("force"):
         argv.append("--force")
     return argv + ["--no-review"]
@@ -1389,6 +1391,9 @@ def seed_edit_argv(fields, ws_real, py=sys.executable):
         argv += ["--strength", repr(float(fields["strength"]))]
     if fields.get("critic") is True:
         argv.append("--critic")
+    for item in fields.get("extra_refs") or []:      # reference images spec 3.6
+        path = os.path.join(run_dir, item["file"])
+        argv += ["--extra-ref", path + ":" + item["caption"] if item.get("caption") else path]
     return argv + ["--candidates", str(fields["candidates"]), "--seed", str(fields["seed"]),
                    "--run-dir", run_dir]
 
@@ -1472,6 +1477,46 @@ def help_flags(ws_real):
     with _HELP_LOCK:
         _HELP_CACHE[key] = value
     return value
+
+
+_TOOL_HELP_CACHE = {}
+EXTRA_REFS_TOOL_MSG = ("%s has no --extra-ref option in this workspace (it predates reference images); choose a "
+                       "workspace with a newer release")
+
+
+def tool_help_flags(ws_real, tool, *args):
+    """(flags, error) of <ws>/bin/<tool> [args...] --help, cached by (ws, tool, args, mtime_ns of bin/<tool>)
+    (reference images spec 3.6). flags is a frozenset, or None with error "cannot read bin/<tool> [args] --help
+    (exit N): <last stderr line>"."""
+    name = " ".join(("bin/" + tool,) + args)
+    path = os.path.join(ws_real, "bin", tool)
+    try:
+        key = (ws_real, tool, args, os.stat(path).st_mtime_ns)
+    except OSError as e:
+        return None, "cannot read %s --help (exit none): %s" % (name, e.strerror or e)
+    with _HELP_LOCK:
+        if key in _TOOL_HELP_CACHE:
+            return _TOOL_HELP_CACHE[key]
+    run = run_light(tool_argv(ws_real, tool, *(args + ("--help",))), ws_real)
+    if run["timed_out"]:
+        return None, "cannot read %s --help (timed out after %d s)" % (name, LIGHT_TIMEOUT)
+    if run["exit_code"] == 0:
+        value = (frozenset(parse_help_flags(run["stdout"])), None)
+    else:
+        code = "none" if run["exit_code"] is None else str(run["exit_code"])
+        value = (None, "cannot read %s --help (exit %s): %s" % (name, code, last_line(run["stderr"])))
+    with _HELP_LOCK:
+        _TOOL_HELP_CACHE[key] = value
+    return value
+
+
+def extra_refs_tool_error(ws_real, tool, *args):
+    """None when <ws>/bin/<tool> [args] --help lists --extra-ref, else the 409 text (reference images spec 3.0
+    Decision 9)."""
+    flags, error = tool_help_flags(ws_real, tool, *args)
+    if flags is None:
+        return error
+    return None if "--extra-ref" in flags else EXTRA_REFS_TOOL_MSG % " ".join(("bin/" + tool,) + args)
 
 
 def supported_map(flags):

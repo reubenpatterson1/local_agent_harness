@@ -4,7 +4,8 @@ registry model (docs/superpowers/specs/2026-11-02-seed-generator-design.md, Sect
 docs/superpowers/specs/2026-11-02-seed-models-design.md, Section 3).
 
   bin/seed-edit --source PATH --prompt TEXT --model zimage|qwen [--qwen-model ID] [--lora ID=SCALE ...]
-                [--strength S] [--candidates N] [--seed N] [--critic [--critic-rounds N]] --run-dir DIR
+                [--strength S] [--candidates N] [--seed N] [--extra-ref PATH[:CAPTION] ...]
+                [--critic [--critic-rounds N]] --run-dir DIR
   bin/seed-edit --probe
 
 The movie-ui runs it as a queued GPU job of kind seed-edit; it also runs by hand. Candidate i
@@ -23,6 +24,11 @@ content safety before it gets its final name. --probe prints one JSON line {"qwe
 candidate for broken bodies between Qwen batches and re-edit the failures with new seeds, at most
 --critic-rounds N (0 to 4, default 2) more times; the best attempt stays cand_NN.png and run.json
 records each candidate's critic verdict (docs/superpowers/specs/2026-11-27-image-critic-design.md).
+
+--extra-ref PATH[:CAPTION] (Qwen models only, at most the model's max_references - 1, and 9) adds a
+reference image every candidate edit also gets after the source: it is copied to
+<run dir>/ref_KK.<ext>, recorded in run.json's extra_refs, and named in the prompt by its caption
+(docs/superpowers/specs/2026-12-06-reference-images-seeds-characters-design.md).
 
 Exit codes: 0 every candidate ended ok or blocked; 1 the backend failed (finished candidates are
 kept, the rest are failed); 2 refused before any model loaded; 130 interrupted (SIGINT, SIGTERM
@@ -51,6 +57,7 @@ character_dataset and image_critic are imported inside the functions that use th
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -79,6 +86,11 @@ SAFETY_SKILL = "seed_edit"
 BACKEND_LABELS = {"zimage": "Z-Image", "mflux": "mflux", "diffusers": "diffusers"}
 
 EXTS = {"PNG": "png", "JPEG": "jpg", "MPO": "jpg", "WEBP": "webp"}
+
+SEED_REFS_USE_ONE = (". Use it only where the edit below calls for it, and take from it whatever it is named for, even "
+                     "if that is not a person. ")
+SEED_REFS_USE_MANY = (". Use each of them only where the edit below calls for it, and take from each whatever it is "
+                      "named for, even if that is not a person. ")
 
 
 class Refusal(Exception):
@@ -109,6 +121,7 @@ def parse(argv):
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--critic", action="store_true")
     parser.add_argument("--critic-rounds", type=str)
+    parser.add_argument("--extra-ref", dest="extra_ref", type=str, action="append", metavar="PATH[:CAPTION]")
     return parser.parse_args(argv)
 
 
@@ -116,7 +129,8 @@ def check_args(args):
     """SG4 and seed models SQ12: the cleaned options (None for --probe), or Refusal with the first
     failing rule's text."""
     given = (args.source, args.prompt, args.model, args.strength, args.candidates, args.seed, args.run_dir,
-             args.qwen_model, args.lora, args.critic_rounds, True if args.critic else None)
+             args.qwen_model, args.lora, args.critic_rounds, True if args.critic else None,
+             args.extra_ref)
     if args.probe:
         if any(value is not None for value in given):
             raise Refusal("--probe takes no other options")
@@ -175,10 +189,19 @@ def check_args(args):
     if args.critic_rounds is not None and not (re.fullmatch(r"[0-9]+", args.critic_rounds)
                                                and int(args.critic_rounds) <= 4):
         raise Refusal("--critic-rounds must be an integer from 0 to 4")
+    refs = list(args.extra_ref or [])
+    if refs and args.model != "qwen":
+        raise Refusal("--extra-ref is only for --model qwen")
+    if len(refs) > lib.EXTRA_REFS_MAX:
+        raise Refusal("--extra-ref is given %d times; at most 9 reference images are allowed" % len(refs))
+    problem = qe.extra_refs_cap_problem(qwen_model, len(refs)) if refs else None
+    if problem is not None:
+        raise Refusal(problem)
     return {"source": args.source, "prompt": args.prompt, "model": args.model, "strength": strength,
             "candidates": candidates, "seed": seed, "run_dir": os.path.abspath(args.run_dir),
             "qwen_model": qwen_model, "loras": loras, "critic": bool(args.critic),
-            "critic_rounds": None if args.critic_rounds is None else int(args.critic_rounds)}
+            "critic_rounds": None if args.critic_rounds is None else int(args.critic_rounds),
+            "extra_refs": refs}
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +255,61 @@ def prepare_source(ctx):
     image.save(os.path.join(ctx["work"], "source.png"))
     ctx["width"], ctx["height"] = width, height
     say("seed-edit: source %dx%d -> %dx%d" % (w0, h0, width, height))
+
+
+def read_ref(path, value):
+    """Reference images spec 3.3: (PIL format, the EXIF-transposed RGB image) of one --extra-ref file, or Refusal."""
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(path) as img:
+            fmt = img.format
+            if fmt not in EXTS:
+                raise Refusal("--extra-ref %s: must be a PNG, JPEG or WebP image (got %s)" % (value, fmt))
+            image = ImageOps.exif_transpose(img).convert("RGB")
+    except Refusal:
+        raise
+    except Exception as e:
+        raise Refusal("--extra-ref %s: cannot read it as an image (%s: %s)" % (value, type(e).__name__, e))
+    return fmt, image
+
+
+def prepare_refs(ctx):
+    """Reference images spec 3.3: copy every --extra-ref to <run>/ref_KK.<ext> (unless it is that file), save its
+    transposed RGB image as work/ref_KK.png and record run.json's extra_refs; nothing without --extra-ref."""
+    refs, seen = [], {}
+    for k, value in enumerate(ctx["opts"]["extra_refs"], start=1):
+        try:
+            path, caption = qe.split_extra_ref(value)
+        except qe.SelectionError as e:
+            raise Refusal(str(e))
+        fmt, image = read_ref(path, value)
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        if digest in seen:
+            raise Refusal("--extra-ref %s and %s are the same image bytes; give each reference image once"
+                          % (seen[digest], value))
+        seen[digest] = value
+        name = "ref_%02d.%s" % (k, EXTS[fmt])
+        dest = os.path.join(ctx["dir"], name)
+        if not (os.path.exists(dest) and os.path.samefile(path, dest)):
+            shutil.copyfile(path, dest)
+        work = os.path.join(ctx["work"], "ref_%02d.png" % k)
+        image.save(work)
+        ctx["ref_paths"].append(work)
+        refs.append({"file": name, "caption": caption, "sha256": digest})
+    if refs:
+        ctx["record"]["extra_refs"] = refs
+        say("seed-edit: reference images: %s" % "; ".join(
+            '%s ("%s")' % (r["file"], r["caption"]) if r["caption"] else "%s (no caption)" % r["file"] for r in refs))
+
+
+def ref_prompt(prompt, refs):
+    """Reference images spec 3.0 Decision 3: the reference sentence (Picture 2 onward) and its ending in front of
+    prompt; prompt itself without refs."""
+    if not refs:
+        return prompt
+    return (qe.reference_sentence([r["caption"] for r in refs], 1)
+            + (SEED_REFS_USE_ONE if len(refs) == 1 else SEED_REFS_USE_MANY) + prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -307,8 +385,13 @@ def preflight(ctx):
     problem, _paths = qe.install_problem(entry["id"], opts["loras"])
     if problem is not None:
         raise Refusal(problem)
+    total = 1 + len(ctx["ref_paths"])
+    if total > 1:
+        problem = qe.reference_memory_problem(entry["id"], total)
+        if problem is not None:
+            raise Refusal("--extra-ref: " + problem)
     try:
-        qe.wait_for_memory(entry["memory_gib"], entry["label"])
+        qe.wait_for_memory(qe.entry_floor(entry, total), entry["label"])
     except qe.Unavailable as e:
         raise Refusal(str(e))
     settings = seedgen.qwen_settings(entry["id"], opts["loras"])
@@ -444,9 +527,14 @@ def run_qwen(ctx):
     returns None or the SG17 text. The bf16 child stages cand_NN.part.png, mflux cand_NN.pending.png."""
     opts, rec, entry = ctx["opts"], ctx["record"], ctx["entry"]
     stage = pending_path if entry["backend"] == "mflux" else part_path
-    jobs = [{"n": c["n"], "seed": c["seed"], "prompt": opts["prompt"],
-             "source": os.path.join(ctx["work"], "source.png"), "stage_path": stage(ctx, c["n"]),
+    refs = rec.get("extra_refs") or []
+    prompt = ref_prompt(opts["prompt"], refs)
+    source = os.path.join(ctx["work"], "source.png")
+    jobs = [{"n": c["n"], "seed": c["seed"], "prompt": prompt, "source": source, "stage_path": stage(ctx, c["n"]),
              "output_path": final_path(ctx, c["n"])} for c in rec["candidates"]]
+    if ctx["ref_paths"]:
+        for job in jobs:
+            job["sources"] = [source] + ctx["ref_paths"]
     if not opts["critic"]:
         _results, failure = qe.run_jobs(entry["id"], opts["loras"], jobs, ctx["width"], ctx["height"], SAFETY_SKILL,
                                         ctx["work"], on_result=lambda r: finish(ctx, r["n"], r["status"], r["seconds"]),
@@ -473,6 +561,7 @@ def run(ctx):
     rec = ctx["record"]
     try:
         prepare_source(ctx)
+        prepare_refs(ctx)
     except Refusal as e:
         return refuse(ctx, str(e))
     rec["state"] = "running"
@@ -514,7 +603,7 @@ def main(argv=None):
     os.makedirs(run_dir, exist_ok=True)
     os.makedirs(os.path.join(run_dir, "work"), exist_ok=True)
     ctx = {"dir": run_dir, "work": os.path.join(run_dir, "work"), "opts": opts,
-           "record": new_record(run_dir, opts)}
+           "record": new_record(run_dir, opts), "ref_paths": []}
     say("seed-edit: run %s" % run_dir)
     try:
         return run(ctx)
